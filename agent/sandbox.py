@@ -35,22 +35,27 @@ class SandboxUnavailable(RuntimeError):
 @dataclasses.dataclass(frozen=True)
 class FsPolicy:
     """Allowlist filesystem confinement. Home is denied by default; allow_ro /
-    allow_rw subtrees are opened, deny subtrees re-masked last. System paths
-    stay open."""
+    allow_rw subtrees are opened, deny subtrees re-masked last, and expose_ro
+    paths are re-opened read-only *inside* denied subtrees (e.g. the frozen
+    bin/z3 binary, whose real file lives in the hidden solvers/z3 tree).
+    System paths stay open."""
     allow_rw: tuple = ()
     allow_ro: tuple = ()
     deny: tuple = ()
+    expose_ro: tuple = ()
 
-    def merged(self, *, allow_rw=(), allow_ro=(), deny=()):
+    def merged(self, *, allow_rw=(), allow_ro=(), deny=(), expose_ro=()):
         return FsPolicy(allow_rw=(*self.allow_rw, *allow_rw),
                         allow_ro=(*self.allow_ro, *allow_ro),
-                        deny=(*self.deny, *deny))
+                        deny=(*self.deny, *deny),
+                        expose_ro=(*self.expose_ro, *expose_ro))
 
     def provenance(self):
         def actual(roots):
             return sorted({str(Path(r).resolve()) for r in roots if Path(r).exists()})
         return {'allow_rw': actual(self.allow_rw), 'allow_ro': actual(self.allow_ro),
-                'deny': actual(self.deny), 'default': 'home denied; system paths open'}
+                'deny': actual(self.deny), 'expose_ro': actual(self.expose_ro),
+                'default': 'home denied; system paths open'}
 
 
 def _resolve_existing(roots):
@@ -72,7 +77,7 @@ def _sb_esc(s):
     return s.replace('\\', '\\\\').replace('"', '\\"')
 
 
-def _seatbelt_profile(home, allow_ro, allow_rw, deny):
+def _seatbelt_profile(home, allow_ro, allow_rw, deny, expose_ro=()):
     def subpaths(roots):
         return '\n'.join('        (subpath "%s")' % _sb_esc(r) for r in roots)
     ancestors = set()
@@ -95,6 +100,14 @@ def _seatbelt_profile(home, allow_ro, allow_rw, deny):
         lines += ['(allow file-read* file-write*', subpaths(allow_rw), ')']
     if deny:
         lines += ['(deny file-read* file-write*', subpaths(deny), ')']
+    if expose_ro:
+        # last rules win: re-open these paths read-only inside the denied subtrees,
+        # with metadata on their ancestors so path traversal resolves
+        exp_ancestors = {str(p) for e in expose_ro for p in Path(e).parents}
+        lines += ['(allow file-read-metadata']
+        lines += ['        (literal "%s")' % _sb_esc(a) for a in sorted(exp_ancestors)]
+        lines += [')']
+        lines += ['(allow file-read*', subpaths(expose_ro), ')']
     return '\n'.join(lines) + '\n'
 
 
@@ -121,7 +134,7 @@ def _bwrap_check(launcher):
     _bwrap_ok = True
 
 
-def _bwrap_args(launcher, home, allow_ro, allow_rw, deny):
+def _bwrap_args(launcher, home, allow_ro, allow_rw, deny, expose_ro=()):
     home_p = Path(home)
     args = [launcher, '--die-with-parent', '--dev-bind', '/', '/',
             '--perms', '0111', '--tmpfs', home]
@@ -134,7 +147,13 @@ def _bwrap_args(launcher, home, allow_ro, allow_rw, deny):
     for r in sorted(set(deny)):
         if not Path(r).is_dir():
             raise SandboxUnavailable('deny root %s is not a directory' % r)
-        args += ['--perms', '0000', '--tmpfs', r]
+        # a deny root with an exposure inside must stay traversable; the tmpfs
+        # masks its real contents either way
+        traversable = any(_covers(r, e) for e in expose_ro)
+        args += ['--perms', '0755' if traversable else '0000', '--tmpfs', r]
+    # re-opened read-only inside denied subtrees; after the tmpfs masks, so the bind wins
+    for e in sorted(set(expose_ro)):
+        args += ['--ro-bind', e, e]
     return args
 
 
@@ -145,6 +164,7 @@ def fs_confine_wrap(argv, policy, *, protect=None):
     allow_ro = _resolve_existing(policy.allow_ro)
     allow_rw = _resolve_existing(policy.allow_rw)
     deny = _resolve_existing(policy.deny)
+    expose_ro = _resolve_existing(policy.expose_ro)
     for r in allow_ro + allow_rw:
         if Path(r) == Path(home):
             raise SandboxUnavailable('allow root is the whole home: confinement would be vacuous')
@@ -160,13 +180,13 @@ def fs_confine_wrap(argv, policy, *, protect=None):
         launcher = shutil.which('sandbox-exec')
         if not launcher:
             raise SandboxUnavailable('sandbox-exec not found on this macOS host')
-        return [launcher, '-p', _seatbelt_profile(home, allow_ro, allow_rw, deny), *argv]
+        return [launcher, '-p', _seatbelt_profile(home, allow_ro, allow_rw, deny, expose_ro), *argv]
     if sys.platform.startswith('linux'):
         launcher = shutil.which('bwrap')
         if not launcher:
             raise SandboxUnavailable('bwrap not found; install bubblewrap for FS confinement')
         _bwrap_check(launcher)
-        return [*_bwrap_args(launcher, home, allow_ro, allow_rw, deny), *argv]
+        return [*_bwrap_args(launcher, home, allow_ro, allow_rw, deny, expose_ro), *argv]
     raise SandboxUnavailable('filesystem confinement not implemented on %r' % sys.platform)
 
 

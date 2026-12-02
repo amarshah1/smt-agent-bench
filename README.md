@@ -73,7 +73,8 @@ configurations follow the paper:
 - Results: `results/<config>-<split>-t<T>/<set>.csv`, one row per query, plus `meta.json` with the solver's git
   commit. Runs resume where they stopped.
 
-The task for the agents is in [TASK.md](TASK.md).
+The task for the agents is in [TASK.md](TASK.md). The setup checklist for the pilot experiment
+(and the solver versions it runs on) is in [PILOT.md](PILOT.md).
 
 ## Baseline, and known issues as of 2026-11-18
 

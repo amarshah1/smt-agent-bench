@@ -67,7 +67,10 @@ referee's post-run judge. It runs the dev split and the holdout split; the score
 The agent works only on the dev split. `run.py` builds `.bench-view/`, which holds hard links to the 259 dev
 queries and the canaries, and points the agent at it with `BENCH_ROOT`. The sandbox denies `benchmarks/`
 (so the 2,317 holdout queries cannot be read), `.referee/` (the grader's Z3 holdout reference and its holdout
-runs), and `runs/` (earlier grades). The grader runs outside the sandbox and uses the full `benchmarks/`.
+runs), `runs/` (earlier grades), and **every solver tree except the target** — in particular Z3's source,
+which sits in `solvers/z3` when Z3 was built from source, and the other agent solvers. Only the frozen
+`bin/z3` reference *binary* is re-exposed read-only inside the hidden tree (the eDRAT checker uses it as an
+oracle). The grader runs outside the sandbox and uses the full `benchmarks/`.
 
 ## Sandbox policy (enforced, not prose)
 

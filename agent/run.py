@@ -142,9 +142,19 @@ def build_policy(solver):
     hidden = [BENCH, Path(grading.REFEREE), RUNS]
     for d in hidden:
         d.mkdir(parents=True, exist_ok=True)
+    # every other solver tree stays hidden too: Z3's source (when Z3 was built from
+    # source, its tree sits in solvers/z3) and the non-target agent solvers. Only the
+    # frozen bin/z3 reference binary is re-exposed read-only — the edrat checker needs
+    # it as an oracle, and its real file lives inside the hidden solvers/z3 tree.
+    others = sorted(d for d in (ROOT / 'solvers').iterdir()
+                    if d.is_dir() and d.name != solver)
+    hidden += others
+    z3 = (ROOT / 'bin' / 'z3').resolve()
+    expose = [z3] if any(o == z3 or o in z3.parents for o in others) else []
     return sandbox.FsPolicy(allow_rw=tuple(str(p) for p in allow_rw),
                             allow_ro=tuple(str(p) for p in allow_ro),
-                            deny=tuple(str(p) for p in list(st['deny']) + hidden))
+                            deny=tuple(str(p) for p in list(st['deny']) + hidden),
+                            expose_ro=tuple(str(p) for p in expose))
 
 
 def main():
