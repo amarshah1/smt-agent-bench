@@ -251,8 +251,9 @@ def build_policy(solver):
     hidden += sorted((ROOT / 'results').glob('z3-*'))
     # every other solver tree stays hidden too: Z3's source (when Z3 was built from
     # source, its tree sits in solvers/z3) and the non-target agent solvers. Only the
-    # frozen bin/z3 reference binary is re-exposed read-only — the edrat checker needs
-    # it as an oracle, and its real file lives inside the hidden solvers/z3 tree.
+    # frozen bin/z3 reference binary is re-exposed, and only *execute-only* — the edrat
+    # checker execs it as an oracle, but the agent cannot read or disassemble it to
+    # learn how Z3 handles these queries. Its real file lives inside hidden solvers/z3.
     others = sorted(d for d in (ROOT / 'solvers').iterdir()
                     if d.is_dir() and d.name != solver)
     hidden += others
@@ -261,7 +262,7 @@ def build_policy(solver):
     return sandbox.FsPolicy(allow_rw=tuple(str(p) for p in allow_rw),
                             allow_ro=tuple(str(p) for p in allow_ro),
                             deny=tuple(str(p) for p in list(st['deny']) + hidden),
-                            expose_ro=tuple(str(p) for p in expose))
+                            expose_exec=tuple(str(p) for p in expose))
 
 
 def main():

@@ -17,6 +17,9 @@ Verdict ladder (mapped to this benchmark's rules, see TASK.md):
                agent). This is the headline score: score_gap_pp. Lower is better.
 
 A run that fails L3 is INVALID regardless of its gap (an unsound answer scores 0).
+
+The graded solver itself runs FS-confined (BENCH_CONFINE=1 -> scripts/bench.py), so a
+solver that tries to call the bin/z3 oracle or another solver fails at the OS level.
 """
 import json
 import os
@@ -106,7 +109,9 @@ def measure(solver, config, *, split='dev', timeout=60, out_dir, jobs=None, sets
            '--sets', ','.join(sets)]
     if jobs:
         cmd += ['-j', str(jobs)]
-    run = _run(cmd)
+    # BENCH_CONFINE: the graded solver runs FS-confined (cannot exec bin/z3 or the other
+    # solvers; see confine_solver in scripts/bench.py). The proof checkers are unaffected.
+    run = _run(cmd, env={**os.environ, 'BENCH_CONFINE': '1'})
     row = _score_json(out_dir, ref)
     gaps = []
     per_set = {}

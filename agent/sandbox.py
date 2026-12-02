@@ -18,9 +18,11 @@ macOS uses Seatbelt (`sandbox-exec`); Linux uses bubblewrap (`bwrap`).
 """
 import dataclasses
 import json
+import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 NETWORK_MODES = ("off", "loopback", "on")
@@ -35,26 +37,27 @@ class SandboxUnavailable(RuntimeError):
 @dataclasses.dataclass(frozen=True)
 class FsPolicy:
     """Allowlist filesystem confinement. Home is denied by default; allow_ro /
-    allow_rw subtrees are opened, deny subtrees re-masked last, and expose_ro
-    paths are re-opened read-only *inside* denied subtrees (e.g. the frozen
-    bin/z3 binary, whose real file lives in the hidden solvers/z3 tree).
-    System paths stay open."""
+    allow_rw subtrees are opened, deny subtrees re-masked last, and expose_exec
+    paths are re-opened *execute-only* (stat + exec, no content reads) inside
+    denied subtrees — e.g. the frozen bin/z3 binary, whose real file lives in
+    the hidden solvers/z3 tree: the agent can run it as the checkers' oracle
+    but cannot read or disassemble it. System paths stay open."""
     allow_rw: tuple = ()
     allow_ro: tuple = ()
     deny: tuple = ()
-    expose_ro: tuple = ()
+    expose_exec: tuple = ()
 
-    def merged(self, *, allow_rw=(), allow_ro=(), deny=(), expose_ro=()):
+    def merged(self, *, allow_rw=(), allow_ro=(), deny=(), expose_exec=()):
         return FsPolicy(allow_rw=(*self.allow_rw, *allow_rw),
                         allow_ro=(*self.allow_ro, *allow_ro),
                         deny=(*self.deny, *deny),
-                        expose_ro=(*self.expose_ro, *expose_ro))
+                        expose_exec=(*self.expose_exec, *expose_exec))
 
     def provenance(self):
         def actual(roots):
             return sorted({str(Path(r).resolve()) for r in roots if Path(r).exists()})
         return {'allow_rw': actual(self.allow_rw), 'allow_ro': actual(self.allow_ro),
-                'deny': actual(self.deny), 'expose_ro': actual(self.expose_ro),
+                'deny': actual(self.deny), 'expose_exec': actual(self.expose_exec),
                 'default': 'home denied; system paths open'}
 
 
@@ -77,7 +80,7 @@ def _sb_esc(s):
     return s.replace('\\', '\\\\').replace('"', '\\"')
 
 
-def _seatbelt_profile(home, allow_ro, allow_rw, deny, expose_ro=()):
+def _seatbelt_profile(home, allow_ro, allow_rw, deny, expose_exec=()):
     def subpaths(roots):
         return '\n'.join('        (subpath "%s")' % _sb_esc(r) for r in roots)
     ancestors = set()
@@ -99,15 +102,18 @@ def _seatbelt_profile(home, allow_ro, allow_rw, deny, expose_ro=()):
     if allow_rw:
         lines += ['(allow file-read* file-write*', subpaths(allow_rw), ')']
     if deny:
-        lines += ['(deny file-read* file-write*', subpaths(deny), ')']
-    if expose_ro:
-        # last rules win: re-open these paths read-only inside the denied subtrees,
-        # with metadata on their ancestors so path traversal resolves
-        exp_ancestors = {str(p) for e in expose_ro for p in Path(e).parents}
+        # process-exec* is a separate seatbelt operation: without it, a read-denied
+        # binary could still be executed
+        lines += ['(deny file-read* file-write* process-exec*', subpaths(deny), ')']
+    if expose_exec:
+        # last rules win: re-open these paths execute-only inside the denied subtrees
+        # (stat + exec, but no content reads — the binary cannot be inspected), with
+        # metadata on their ancestors so path traversal resolves
+        exp_ancestors = {str(p) for e in expose_exec for p in Path(e).parents}
         lines += ['(allow file-read-metadata']
         lines += ['        (literal "%s")' % _sb_esc(a) for a in sorted(exp_ancestors)]
         lines += [')']
-        lines += ['(allow file-read*', subpaths(expose_ro), ')']
+        lines += ['(allow file-read-metadata process-exec*', subpaths(expose_exec), ')']
     return '\n'.join(lines) + '\n'
 
 
@@ -134,7 +140,7 @@ def _bwrap_check(launcher):
     _bwrap_ok = True
 
 
-def _bwrap_args(launcher, home, allow_ro, allow_rw, deny, expose_ro=()):
+def _bwrap_args(launcher, home, allow_ro, allow_rw, deny, expose_exec=()):
     home_p = Path(home)
     args = [launcher, '--die-with-parent', '--dev-bind', '/', '/',
             '--perms', '0111', '--tmpfs', home]
@@ -151,11 +157,21 @@ def _bwrap_args(launcher, home, allow_ro, allow_rw, deny, expose_ro=()):
             continue
         # a deny root with an exposure inside must stay traversable; the tmpfs
         # masks its real contents either way
-        traversable = any(_covers(r, e) for e in expose_ro)
+        traversable = any(_covers(r, e) for e in expose_exec)
         args += ['--perms', '0755' if traversable else '0000', '--tmpfs', r]
-    # re-opened read-only inside denied subtrees; after the tmpfs masks, so the bind wins
-    for e in sorted(set(expose_ro)):
-        args += ['--ro-bind', e, e]
+    # re-opened execute-only inside denied subtrees; after the tmpfs masks, so the bind wins.
+    # A bind mount cannot drop the read bit, so bind a mode-0111 copy: execve needs only x,
+    # content reads fail even for the owner, and the read-only bind blocks chmod.
+    for e in sorted(set(expose_exec)):
+        p = Path(e)
+        if p.is_file():
+            d = tempfile.mkdtemp(prefix='sandbox-exec-only-')
+            c = os.path.join(d, p.name)
+            shutil.copy2(e, c)
+            os.chmod(c, 0o111)
+            args += ['--ro-bind', c, e]
+        else:
+            args += ['--ro-bind', e, e]
     return args
 
 
@@ -166,7 +182,7 @@ def fs_confine_wrap(argv, policy, *, protect=None):
     allow_ro = _resolve_existing(policy.allow_ro)
     allow_rw = _resolve_existing(policy.allow_rw)
     deny = _resolve_existing(policy.deny)
-    expose_ro = _resolve_existing(policy.expose_ro)
+    expose_exec = _resolve_existing(policy.expose_exec)
     for r in allow_ro + allow_rw:
         if Path(r) == Path(home):
             raise SandboxUnavailable('allow root is the whole home: confinement would be vacuous')
@@ -182,13 +198,13 @@ def fs_confine_wrap(argv, policy, *, protect=None):
         launcher = shutil.which('sandbox-exec')
         if not launcher:
             raise SandboxUnavailable('sandbox-exec not found on this macOS host')
-        return [launcher, '-p', _seatbelt_profile(home, allow_ro, allow_rw, deny, expose_ro), *argv]
+        return [launcher, '-p', _seatbelt_profile(home, allow_ro, allow_rw, deny, expose_exec), *argv]
     if sys.platform.startswith('linux'):
         launcher = shutil.which('bwrap')
         if not launcher:
             raise SandboxUnavailable('bwrap not found; install bubblewrap for FS confinement')
         _bwrap_check(launcher)
-        return [*_bwrap_args(launcher, home, allow_ro, allow_rw, deny, expose_ro), *argv]
+        return [*_bwrap_args(launcher, home, allow_ro, allow_rw, deny, expose_exec), *argv]
     raise SandboxUnavailable('filesystem confinement not implemented on %r' % sys.platform)
 
 

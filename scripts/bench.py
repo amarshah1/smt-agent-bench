@@ -132,6 +132,41 @@ def no_core_dumps():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
 
+# With BENCH_CONFINE=1 (agent/grade.py sets it for authoritative runs), the solver process is
+# FS-confined so it cannot read or execute the referee's z3 oracle, the other solver trees, or
+# earlier results — "the solver must not call another SMT solver" enforced at the OS level, not
+# just by rule. Only the solver is confined; the proof checkers run outside and may use the
+# oracle. The z3 reference config is exempt (it is the oracle). Fails closed if the host cannot
+# confine.
+_confine_cache = {}
+
+
+def confine_solver(cmd, cfg):
+    if os.environ.get('BENCH_CONFINE') != '1' or CONFIGS[cfg][1] == 'z3':
+        return cmd
+    if cfg not in _confine_cache:
+        sys.path.insert(0, ROOT)
+        try:
+            from agent import sandbox
+        except ImportError as e:
+            sys.exit('BENCH_CONFINE=1 but agent/sandbox.py is unavailable (fail closed): %s' % e)
+        mine = os.path.realpath(b(CONFIGS[cfg][0]))
+        deny = [os.path.realpath(b('z3'))] + \
+               [os.path.join(ROOT, d) for d in ('.referee', 'results', 'runs')]
+        sdir = os.path.join(ROOT, 'solvers')
+        if os.path.isdir(sdir):
+            for d in sorted(os.listdir(sdir)):
+                p = os.path.join(sdir, d)
+                if os.path.isdir(p) and not mine.startswith(p + os.sep):
+                    deny.append(p)
+        policy = sandbox.FsPolicy(allow_ro=(ROOT,), deny=tuple(deny))
+        try:
+            _confine_cache[cfg] = sandbox.fs_confine_wrap([], policy)
+        except sandbox.SandboxUnavailable as e:
+            sys.exit('BENCH_CONFINE=1 but this host cannot confine (fail closed): %s' % e)
+    return _confine_cache[cfg] + cmd
+
+
 def run_limited(cmd, timeout, stdout_path=None, cwd=None):
     """Runs CMD with a wall-clock limit, killing its process group. Returns (stdout, stderr, secs, rc|None)."""
     t0 = time.time()
@@ -193,7 +228,7 @@ def solve(cfg, family, query, timeout, work):
         if r.returncode != 0:
             return dict(status='error', seconds=0.0, note='prep: ' + r.stderr.strip()[-200:])
         cmd = [exe, '--timelimit=%d' % timeout, q]
-    out, err, secs, rc = run_limited(cmd, timeout + 5, stdout_path)
+    out, err, secs, rc = run_limited(confine_solver(cmd, cfg), timeout + 5, stdout_path)
     m = VERDICT_RE.search(out)
     if rc is None:
         status = 'timeout'

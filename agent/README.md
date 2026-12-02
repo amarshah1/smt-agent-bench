@@ -97,6 +97,12 @@ delivered as a prompt, not displayed as wrapped markdown.
   state it needs to run. Verified: referee **reads** succeed, referee/`bin/z3`/`$HOME` **writes** fail.
 - **Network:** `--network off` (default) drops `WebFetch`/`WebSearch` and denies network-capable Bash
   commands (curl/wget/pip/npm/git-network/…) via a `permissions.deny` tool-policy.
+- **Grading-time solver confinement:** `grade.py` sets `BENCH_CONFINE=1`, and `bench.py` then wraps each
+  *solver* invocation (not the proof checkers) in the FS sandbox: the graded solver cannot read or execute
+  `bin/z3`, the other solver trees, `.referee/`, `results/`, or `runs/`. "The solver must not call another
+  SMT solver" is thus OS-enforced on the run that counts, not just stated in the prompt. The z3 reference
+  config is exempt (it *is* the oracle); grading runs outside the agent sandbox, so there is no
+  Seatbelt-nesting conflict. Fails closed if the host cannot confine.
 
 ### macOS caveat (network)
 
