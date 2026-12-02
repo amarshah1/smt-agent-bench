@@ -80,8 +80,8 @@ def _score_json(run_out, ref):
 
 
 def reference(split, timeout, jobs=None):
-    """The Z3 reference run for SPLIT, created if missing. Dev lives in results/ (the agent may use it);
-    holdout lives in .referee/ (the agent cannot see it)."""
+    """The Z3 reference run for SPLIT, created if missing. Dev lives in results/ (hidden from the
+    agent, like all results/z3-*); holdout lives in .referee/ (also hidden)."""
     base = os.path.join(ROOT, 'results') if split == 'dev' else REFEREE
     ref = os.path.join(base, 'z3-%s-t%d' % (split, timeout))
     if not os.path.exists(os.path.join(ref, 'verus.csv')):

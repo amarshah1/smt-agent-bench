@@ -2,9 +2,10 @@
   "solver": "alt-ergo",
   "config": "alt-ergo",
   "language": "OCaml",
+  "blurb": "Alt-Ergo is an SMT solver written in OCaml and aimed at program verification, with native support for quantifiers with triggers, uninterpreted functions, arithmetic, and algebraic datatypes.",
   "bin": "alt-ergo",
-  "build_cmd": "dune build @install  (run inside solvers/alt-ergo with its local opam switch active: eval $(opam env --switch=. --set-switch))",
-  "test_cmd": "dune test",
+  "build_cmd": "eval $(opam env --switch=. --set-switch) && dune build @install",
+  "test_cmd": "eval $(opam env --switch=. --set-switch) && dune test",
   "solved_condition": "A query counts as solved when Alt-Ergo answers `unsat` within the time limit. Alt-Ergo produces no proofs, so there is no proof check \u2014 the soundness canaries (satisfiable queries that must never be answered `unsat`) are what keep it honest. The query is first rewritten from z3-dialect to standard SMT-LIB by `scripts/prep_smtlib.py` (part of the frozen referee); the solver sees that rewritten input.",
   "canary": "SMT-AGENT-BENCH-CANARY 2e864740-dd8a-4d0e-8d6e-675776ee316e",
   "scored_sets": [

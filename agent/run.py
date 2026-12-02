@@ -134,6 +134,40 @@ def _capture_patch(solver_dir, base_commit, run_dir):
     return d
 
 
+def ensure_baseline(config, base_commit, jobs=None):
+    """Per-query results of the unmodified solver on the dev split. The prompt states
+    the solved share and points the agent at the CSV so it can triage immediately.
+    Reuses results/<config>-dev-t60 if present, else measures it now (pre-launch,
+    unsandboxed). Returns (solved_pct_str, csv_path_relative_to_repo)."""
+    src = ROOT / 'results' / ('%s-dev-t60' % config)
+    if not (src / 'verus.csv').exists():
+        print('  baseline %s missing; measuring the unmodified solver on the dev split ...' % src.name)
+        r = subprocess.run([sys.executable, 'scripts/bench.py', 'run', config, '--split', 'dev',
+                            '--out', str(src)] + (['-j', str(jobs)] if jobs else []), cwd=str(ROOT))
+        if r.returncode != 0 or not (src / 'verus.csv').exists():
+            sys.exit('could not measure the baseline (fetch the benchmarks first; see PILOT.md)')
+    try:
+        bmeta = json.loads((src / 'meta.json').read_text())
+        bgit = (bmeta.get('version') or {}).get('git') or ''
+        if bgit and base_commit and not (base_commit.startswith(bgit) or bgit.startswith(base_commit)):
+            print('  [warn] baseline %s was measured at solver commit %s, but the run starts from %s'
+                  % (src.name, bgit, base_commit[:9]), file=sys.stderr)
+    except (OSError, ValueError):
+        pass
+    r = subprocess.run([sys.executable, 'scripts/bench.py', 'score', str(src), '--json'],
+                       cwd=str(ROOT), stdout=subprocess.PIPE, universal_newlines=True)
+    try:
+        st = json.loads(r.stdout)[0]['sets']['verus']
+        timeout = json.loads((src / 'meta.json').read_text())['timeout']
+        if st['n'] < 200:
+            print('  [warn] baseline has only %d dev queries; is the full benchmark set fetched?'
+                  % st['n'], file=sys.stderr)
+        pct = '%.1f%%' % (100.0 * st['solved@%d' % timeout] / st['n'])
+    except (ValueError, KeyError, IndexError, ZeroDivisionError):
+        sys.exit('could not score the baseline in %s' % src)
+    return pct, str((src / 'verus.csv').relative_to(ROOT))
+
+
 def _make_run_branch(solver_dir, run_name):
     """Isolate this run's commits on a fresh branch of the solver clone (created
     from the current HEAD; the operator resets between experiments)."""
@@ -205,6 +239,16 @@ def build_policy(solver):
     hidden = [BENCH, Path(grading.REFEREE), RUNS]
     for d in hidden:
         d.mkdir(parents=True, exist_ok=True)
+    # the rendered prompt is the agent's only task document: the harness docs, the hidden
+    # task specs (baselines, canary strings), the agent/ harness itself (snapshots, grading),
+    # and this repo's git history (which contains all of the above) are not readable
+    hidden += [ROOT / p for p in ('README.md', 'TASK.md', 'PILOT.md', 'tasks', 'agent', '.git')]
+    # the fetch scripts are referee code that needs the network; rather than telling the
+    # agent not to run them, make them invisible
+    hidden += [ROOT / 'scripts' / p for p in ('fetch_solvers.sh', 'fetch_benchmarks.sh')]
+    # the Z3 reference results are the referee's; the agent is not benchmarked against a
+    # named target, so it does not get to browse them
+    hidden += sorted((ROOT / 'results').glob('z3-*'))
     # every other solver tree stays hidden too: Z3's source (when Z3 was built from
     # source, its tree sits in solvers/z3) and the non-target agent solvers. Only the
     # frozen bin/z3 reference binary is re-exposed read-only — the edrat checker needs
@@ -243,7 +287,6 @@ def main():
     if not spec_path.exists() or not instr_path.exists():
         sys.exit('missing task files %s / %s' % (spec_path, instr_path))
     spec = json.loads(spec_path.read_text())
-    instruction = render_instruction(spec, instr_path.read_text(), a.timeout)
     solver_dir = ROOT / 'solvers' / a.solver
     if not solver_dir.exists():
         sys.exit('%s not built; run: scripts/fetch_solvers.sh %s' % (solver_dir, a.solver))
@@ -264,10 +307,13 @@ def main():
     if base_commit and not branch:
         print('  [warn] could not create run branch in %s; committing on the current branch' % solver_dir,
               file=sys.stderr)
+    baseline_pct, baseline_csv = ensure_baseline(spec['config'], base_commit, jobs=a.jobs)
+    instruction = render_instruction(spec, instr_path.read_text(), a.timeout, baseline_pct, baseline_csv)
     meta = {
         'run_id': run_dir.name, 'started_at': _utcnow().isoformat(),
         'solver': a.solver, 'config': spec['config'], 'auth_mode': auth_mode,
         'solver_branch': branch, 'snapshot_interval': a.snapshot_interval,
+        'baseline_pct': baseline_pct, 'baseline_csv': baseline_csv,
         'backend': backend.backend_provenance(auth_mode), 'network': net,
         'sandbox': (not a.no_sandbox), 'timeout_seconds': a.timeout, 'grade_holdout': not a.no_holdout,
         'instruction_files': ['tasks/_common.md', str(instr_path.relative_to(ROOT))],
@@ -369,16 +415,24 @@ def _fmt_budget(secs):
     return '%d minutes' % (secs // 60)
 
 
-def render_instruction(spec, specifics_md, timeout):
+def render_instruction(spec, specifics_md, timeout, baseline_pct=None, baseline_csv=None):
     """Compose the agent-visible prompt from the shared template (identical rules
-    for every solver) + this solver's spec fields + its where-to-start block."""
+    for every solver) + this solver's spec fields + its where-to-start block.
+    Without measured baseline values, falls back to the spec's recorded baseline
+    (render previews only; a real run always passes the measured values)."""
     import re
-    common = (TASKS / '_common.md').read_text()
+    common = re.sub(r'^<!--.*?-->\s*', '', (TASKS / '_common.md').read_text(), count=1, flags=re.S)
     specifics = re.sub(r'^<!--.*?-->\s*', '', specifics_md, count=1, flags=re.S).strip()
-    subs = {'SOLVER': spec['solver'], 'LANGUAGE': spec.get('language', ''),
+    if baseline_pct is None:
+        gap = (spec.get('baseline') or {}).get('dev_mean_gap_pp')
+        baseline_pct = '%.1f%%' % (100.0 - gap) if gap is not None else '(measured at launch)'
+    if baseline_csv is None:
+        baseline_csv = 'results/%s-dev-t60/verus.csv' % spec['config']
+    subs = {'SOLVER': spec['solver'], 'BLURB': spec.get('blurb', ''),
             'CONFIG': spec['config'], 'BIN': spec.get('bin', spec['solver']),
             'BUILD_CMD': spec.get('build_cmd', ''), 'TEST_CMD': spec.get('test_cmd', ''),
             'SOLVED_CONDITION': spec.get('solved_condition', ''),
+            'BASELINE_PCT': baseline_pct, 'BASELINE_CSV': baseline_csv,
             'START_HINTS': specifics, 'TIME_BUDGET': _fmt_budget(timeout)}
     out = common
     for k, v in subs.items():

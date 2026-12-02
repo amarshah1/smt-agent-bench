@@ -2,9 +2,10 @@
   "solver": "cvc5",
   "config": "cvc5",
   "language": "C++",
+  "blurb": "cvc5 is an industrial-strength SMT solver written in C++, supporting a broad range of theories and quantified reasoning, with fine-grained proof production.",
   "bin": "cvc5",
-  "build_cmd": "cmake --build build -j4  (run inside solvers/cvc5)",
-  "test_cmd": "ctest --test-dir build -j4  (the regression suite)",
+  "build_cmd": "cmake --build build -j4",
+  "test_cmd": "ctest --test-dir build -j4",
   "solved_condition": "A query counts as solved only when cvc5 answers `unsat` **and emits a CPC proof that the checker Logos accepts** (`correct`), or that Ethos accepts as a fallback when Logos cannot parse it. An `unsat` without an accepted proof does not count. Changing *how cvc5 prints* its proofs so a checker accepts them is a legitimate improvement; changing the checkers is not.",
   "canary": "SMT-AGENT-BENCH-CANARY c1ea9bce-b17d-4582-9820-9a4542f6498c",
   "scored_sets": [

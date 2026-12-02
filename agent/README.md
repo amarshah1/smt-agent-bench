@@ -82,6 +82,13 @@ which sits in `solvers/z3` when Z3 was built from source, and the other agent so
 `bin/z3` reference *binary* is re-exposed read-only inside the hidden tree (the eDRAT checker uses it as an
 oracle). The grader runs outside the sandbox and uses the full `benchmarks/`.
 
+The rendered prompt is the agent's **only** task document: the sandbox also hides `README.md`, `TASK.md`,
+`PILOT.md`, `tasks/` (the hidden specs: baselines, canary strings), `agent/` (this harness: snapshots,
+grading), and the benchmark repo's `.git` (whose history contains all of the above). Anything the agent
+must know lives in the prompt itself (`tasks/_common.md` + `tasks/<solver>.md`); never reference those
+hidden files from the prompt sources. Prompt sources are written one line per paragraph — the text is
+delivered as a prompt, not displayed as wrapped markdown.
+
 ## Sandbox policy (enforced, not prose)
 
 - **Filesystem (hard, OS-enforced):** write only `solvers/<solver>` + `results/` + build caches

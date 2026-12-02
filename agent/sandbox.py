@@ -146,7 +146,9 @@ def _bwrap_args(launcher, home, allow_ro, allow_rw, deny, expose_ro=()):
         args += ['--bind', r, r]
     for r in sorted(set(deny)):
         if not Path(r).is_dir():
-            raise SandboxUnavailable('deny root %s is not a directory' % r)
+            # mask a single denied file by binding /dev/null over it
+            args += ['--ro-bind', '/dev/null', r]
+            continue
         # a deny root with an exposure inside must stay traversable; the tmpfs
         # masks its real contents either way
         traversable = any(_covers(r, e) for e in expose_ro)
