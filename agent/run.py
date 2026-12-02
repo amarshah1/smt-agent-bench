@@ -9,13 +9,16 @@ can only write the solver, with network off, then grade the result authoritative
 What it does, in order:
   1. resolve auth (api-key / subscription / bedrock / auto)
   2. make a run dir runs/<ts>-<model>-<solver>-<tag>/ and capture provenance
-     (solver base commit, task-file hashes, platform, CLI version)
+     (solver base commit, task-file hashes, platform, CLI version); check out a
+     fresh per-run branch agent/<run-id> in the solver clone for the agent's commits
   3. build the FS sandbox (write only to solvers/<solver> + results + build caches;
-     everything else read-only; benchmarks/, .referee/ and runs/ unreadable) and the
-     network policy. The agent sees only the dev split, through a view of the
-     benchmarks (.bench-view/, BENCH_ROOT). Then launch the agent with the task
-     instruction as its prompt
-  4. save transcript.jsonl, summary.json, COST.md, result.md, patch.diff
+     everything else read-only; benchmarks/, .referee/, runs/ and the other solver
+     trees unreadable) and the network policy. The agent sees only the dev split,
+     through a view of the benchmarks (.bench-view/, BENCH_ROOT). Then launch the
+     agent with the task instruction as its prompt. While it runs, snapshot the
+     solver's working-tree diff hourly into runs/<id>/snapshots/ (the agent is not
+     told and cannot see them)
+  4. save transcript.jsonl, summary.json, COST.md, result.md, patch.diff, commits.txt
   5. rebuild + re-measure on dev and holdout with the frozen referee (agent/grade.py)
      -> grade.json; the headline score is the holdout gap
 
@@ -31,6 +34,7 @@ import os
 import platform
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 from agent import backend, metrics, sandbox, grade as grading
@@ -130,6 +134,63 @@ def _capture_patch(solver_dir, base_commit, run_dir):
     return d
 
 
+def _make_run_branch(solver_dir, run_name):
+    """Isolate this run's commits on a fresh branch of the solver clone (created
+    from the current HEAD; the operator resets between experiments)."""
+    branch = 'agent/' + run_name
+    r = subprocess.run(['git', '-C', str(solver_dir), 'checkout', '-b', branch],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return branch if r.returncode == 0 else None
+
+
+def snapshot_tree(solver_dir, base_commit, out_dir, label):
+    """Capture the solver's current diff vs its base commit without disturbing the
+    agent: everything is staged into a throwaway GIT_INDEX_FILE (the object store
+    is concurrency-safe; the agent's own index is never touched) and diffed."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    idx = out_dir / ('.index-%s' % label)
+    env = {**os.environ, 'GIT_INDEX_FILE': str(idx)}
+
+    def g(args):
+        return subprocess.run(['git', '-C', str(solver_dir)] + args, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, universal_newlines=True, env=env)
+    g(['add', '-A'])
+    head = g(['rev-parse', 'HEAD']).stdout.strip()
+    patch = g(['diff', '--cached', base_commit]).stdout
+    stat = g(['diff', '--cached', '--shortstat', base_commit]).stdout.strip()
+    (out_dir / ('%s.diff' % label)).write_text(patch)
+    if idx.exists():
+        idx.unlink()
+    return {'label': label, 'taken_at': _utcnow().isoformat(), 'head': head,
+            'diff': '%s.diff' % label, 'shortstat': stat}
+
+
+class _Snapshotter(threading.Thread):
+    """Periodic working-tree snapshots of the solver, taken from outside the
+    sandbox while the agent runs. The agent is not told about these, and cannot
+    see them: they land in the run dir under runs/, which the sandbox denies."""
+
+    def __init__(self, solver_dir, base_commit, out_dir, interval):
+        super().__init__(daemon=True)
+        self.solver_dir, self.base, self.out = solver_dir, base_commit, Path(out_dir)
+        self.interval, self._stop, self.entries = interval, threading.Event(), []
+
+    def run(self):
+        n = 0
+        while not self._stop.wait(self.interval):
+            n += 1
+            label = 'h%02d' % n
+            try:
+                self.entries.append(snapshot_tree(self.solver_dir, self.base, self.out, label))
+            except Exception as e:   # a failed snapshot must never break the run
+                self.entries.append({'label': label, 'taken_at': _utcnow().isoformat(),
+                                     'error': str(e)})
+            (self.out / 'snapshots.json').write_text(json.dumps(self.entries, indent=2))
+
+    def stop(self):
+        self._stop.set()
+
+
 def build_policy(solver):
     """FS allowlist: write only solvers/<solver> + results + build caches; the rest
     of the repo (scripts, edrat-check, benchmarks, bin/z3, tools, config.env) is
@@ -137,7 +198,9 @@ def build_policy(solver):
     st = backend.claude_state_paths()
     home = Path.home()
     allow_rw = [ROOT / 'solvers' / solver, ROOT / 'results', home / '.cargo'] + st['allow_rw']
-    allow_ro = [ROOT] + st['allow_ro'] + backend.toolchain_ro_paths()
+    # ~/.config/git stays readable (global excludes); the global *config* is bypassed
+    # via GIT_CONFIG_GLOBAL so an unreadable ~/.gitconfig cannot break the agent's git
+    allow_ro = [ROOT, home / '.config' / 'git'] + st['allow_ro'] + backend.toolchain_ro_paths()
     # the full benchmark sets, the grader's holdout data, and earlier runs' grades stay hidden
     hidden = [BENCH, Path(grading.REFEREE), RUNS]
     for d in hidden:
@@ -163,7 +226,9 @@ def main():
     ap.add_argument('--model', default=None, help='claude model id/alias (default: CLI default)')
     ap.add_argument('--auth', default='auto', choices=['auto', 'api-key', 'subscription', 'bedrock'])
     ap.add_argument('--network', default='off', help='off | loopback | on')
-    ap.add_argument('--timeout', type=int, default=3600, help='wall-clock budget in seconds (the stop criterion)')
+    ap.add_argument('--timeout', type=int, default=43200, help='wall-clock budget in seconds (the stop criterion; default 12 h)')
+    ap.add_argument('--snapshot-interval', type=int, default=3600,
+                    help='seconds between working-tree snapshots (0 disables; the agent is not told)')
     ap.add_argument('--no-holdout', action='store_true', help='grade on dev only (quick; not a final grade)')
     ap.add_argument('--grade-timeout', type=int, default=60, help='per-query timeout when grading')
     ap.add_argument('--tests', action='store_true', help='also run the solver test suite (L2)')
@@ -195,9 +260,14 @@ def main():
 
     argv = backend.build_argv(model=a.model, extra=sandbox.network_cli_args(net))
     base_commit = _git(['rev-parse', 'HEAD'], solver_dir)
+    branch = _make_run_branch(solver_dir, run_dir.name) if base_commit else None
+    if base_commit and not branch:
+        print('  [warn] could not create run branch in %s; committing on the current branch' % solver_dir,
+              file=sys.stderr)
     meta = {
         'run_id': run_dir.name, 'started_at': _utcnow().isoformat(),
         'solver': a.solver, 'config': spec['config'], 'auth_mode': auth_mode,
+        'solver_branch': branch, 'snapshot_interval': a.snapshot_interval,
         'backend': backend.backend_provenance(auth_mode), 'network': net,
         'sandbox': (not a.no_sandbox), 'timeout_seconds': a.timeout, 'grade_holdout': not a.no_holdout,
         'instruction_files': ['tasks/_common.md', str(instr_path.relative_to(ROOT))],
@@ -206,7 +276,13 @@ def main():
     }
     (run_dir / 'prompt.md').write_text(instruction)   # the exact text the agent saw
     meta['dev_view_queries'] = make_dev_view()
-    env_override = {**(env_override or {}), 'BENCH_ROOT': str(VIEW)}
+    # The sandbox denies $HOME, and git treats an unreadable (vs missing) global config
+    # as fatal — which would break the agent's commits. Point git at no global config
+    # and give the agent a fixed commit identity.
+    env_override = {**(env_override or {}), 'BENCH_ROOT': str(VIEW),
+                    'GIT_CONFIG_GLOBAL': '/dev/null',
+                    'GIT_AUTHOR_NAME': 'smt-agent', 'GIT_AUTHOR_EMAIL': 'agent@smt-agent-bench',
+                    'GIT_COMMITTER_NAME': 'smt-agent', 'GIT_COMMITTER_EMAIL': 'agent@smt-agent-bench'}
     if not a.no_sandbox:
         policy = build_policy(a.solver)
         meta['sandbox_policy'] = policy.provenance()
@@ -215,20 +291,34 @@ def main():
         except sandbox.SandboxUnavailable as e:
             sys.exit('sandbox unavailable (fail closed): %s\n  (use --no-sandbox to override, UNSAFE)' % e)
     (run_dir / 'meta.json').write_text(json.dumps(meta, indent=2))
-    print('run %s\n  solver=%s config=%s model=%s auth=%s network=%s sandbox=%s timeout=%ds'
+    print('run %s\n  solver=%s config=%s model=%s auth=%s network=%s sandbox=%s timeout=%ds branch=%s'
           % (run_dir.name, a.solver, spec['config'], a.model or 'default', auth_mode, net,
-             not a.no_sandbox, a.timeout))
+             not a.no_sandbox, a.timeout, branch or '(none)'))
 
-    run = backend.run_agent(argv, instruction, cwd=ROOT, env_override=env_override,
-                            timeout=a.timeout, transcript_path=str(run_dir / 'transcript.jsonl'))
+    snapper = None
+    if a.snapshot_interval > 0 and base_commit:
+        snapper = _Snapshotter(solver_dir, base_commit, run_dir / 'snapshots', a.snapshot_interval)
+        snapper.start()
+    try:
+        run = backend.run_agent(argv, instruction, cwd=ROOT, env_override=env_override,
+                                timeout=a.timeout, transcript_path=str(run_dir / 'transcript.jsonl'))
+    finally:
+        if snapper:
+            snapper.stop()
     m = metrics.collect(run.events)
     diffstat = _capture_patch(solver_dir, base_commit, run_dir)
+    commits = _git(['log', '--format=%h %cI %s', '%s..HEAD' % base_commit], solver_dir) \
+        if base_commit else None
+    if commits is not None:
+        (run_dir / 'commits.txt').write_text(commits + '\n')
     metrics.write_summary(run_dir, m)
     metrics.write_cost_md(run_dir, run_dir.name, m, auth_mode, diffstat)
     (run_dir / 'result.md').write_text(run.final_text or '(no final text)')
 
     meta.update({'finished_at': _utcnow().isoformat(), 'elapsed_seconds': run.seconds,
                  'returncode': run.returncode, 'timed_out': run.timed_out,
+                 'commits_made': len(commits.splitlines()) if commits else 0,
+                 'snapshots_taken': len(snapper.entries) if snapper else 0,
                  'diffstat': diffstat, 'num_events': len(run.events),
                  'cost_usd': (m.get('result') or {}).get('total_cost_usd'),
                  'tool_uses': m['tool_names']})

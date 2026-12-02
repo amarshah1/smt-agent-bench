@@ -52,8 +52,11 @@ time limit, in ways that carry over to queries you have not seen.
 
   For faster loops use `--timeout 10`, `--sets verus`, or `--limit N`. `python3 scripts/bench.py list
   --split dev` prints query paths so you can run the solver on single files.
-- **Commit one idea per commit** in `solvers/{{SOLVER}}`, and in the message say what changed and its effect
-  on dev (e.g. "verus 83.0 -> 85.1"). The harness grades your final committed state, so commit your work.
+- **Commit each completed improvement as its own commit** in `solvers/{{SOLVER}}`, on the branch the
+  harness checked out for this run. Commit when you judge the improvement done and implemented correctly —
+  it builds, the tests pass, and you have measured its dev effect — not while it is half-made. In the
+  message say what changed and its effect on dev (e.g. "verus 83.0 -> 85.1"). Committed progress is never
+  lost: the harness grades your final committed state, so commit your work.
 
 ## Where to start
 

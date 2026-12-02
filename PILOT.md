@@ -93,10 +93,31 @@ python3 -m agent.grade cvc5
 ## 7. Launch the pilot
 
 ```sh
-python3 -m agent.run --solver sundance --model claude-opus-4-8 --timeout 3600
-python3 -m agent.run --solver cvc5    --model claude-opus-4-8 --timeout 3600
+python3 -m agent.run --solver sundance --model claude-opus-4-8   # --timeout defaults to 43200 (12 h)
+python3 -m agent.run --solver cvc5    --model claude-opus-4-8
 ```
 
-Each run writes `runs/<ts>-<model>-<solver>-<tag>/` with the transcript, cost, diff, and the
-authoritative `grade.json` (the agent's self-report never counts). The score is the holdout gap;
-wrong answers on either split invalidate the grade.
+Each run writes `runs/<ts>-<model>-<solver>-<tag>/` with the transcript, cost, diff, the agent's
+commits (`commits.txt`), hourly working-tree snapshots (`snapshots/`; the agent is not told about
+these), and the authoritative `grade.json` (the agent's self-report never counts). The score is the
+holdout gap; wrong answers on either split invalidate the grade.
+
+Each run gets its own branch `agent/<run-id>` in the solver clone, created from the clone's current
+HEAD. **Between experiments, reset the clone to the base** (`git -C solvers/<solver> checkout main`)
+so the next run starts from the unmodified solver, not on top of the previous agent's work.
+
+## 8. Archiving run branches off-machine
+
+Private archive repos exist under `github.com/LeyiCui-Angel` — `sundance-smtbench`, `cvc5-smtbench`,
+`alt-ergo-smtbench`, and `z3-smtbench` (a single-commit snapshot of the z3-5.3.3 reference source;
+agents never modify Z3). They hold the solver base states; push a run's branch there after a run worth
+keeping:
+
+```sh
+git -C solvers/sundance push https://github.com/LeyiCui-Angel/sundance-smtbench.git agent/<run-id>
+```
+
+The archive remotes are deliberately **not** added to the clones' git config (push by URL, as above):
+the clones are agent-visible, and their `.git/config` should keep only the upstream `origin`. The
+repos are private because agent-generated code is unreviewed and Alt-Ergo `next` is under a
+non-commercial license.

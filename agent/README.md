@@ -21,8 +21,8 @@ how to solve a task — it provides the backend, the sandbox, the logging, and t
 # establish the Z3 reference once (grading compares against it)
 python3 scripts/bench.py run z3 --split dev
 
-# run a task (model/auth/network/budget are flags; the stop criterion is --timeout)
-python3 -m agent.run --solver sundance --model claude-opus-4-8 --timeout 3600
+# run a task (model/auth/network/budget are flags; the stop criterion is --timeout, default 12 h)
+python3 -m agent.run --solver sundance --model claude-opus-4-8
 
 # grade a solver's current state by hand (same grade run.py does after a task)
 python3 -m agent.grade sundance          # dev + holdout; --no-holdout for a quick dev-only check
@@ -39,6 +39,16 @@ Auth is auto-detected: `ANTHROPIC_API_KEY` → api-key, else `CLAUDE_CODE_OAUTH_
 - `summary.json` / `COST.md` — tokens, cost, turns, tool-use counts.
 - `result.md` — the agent's final message (its self-report; **advisory only**).
 - `patch.diff` / `changed_files.txt` — the solver diff vs its base commit.
+- `commits.txt` — the agent's commits on the run branch (the task tells it to commit each completed
+  improvement with its dev effect in the message). `run.py` checks out a fresh branch
+  `agent/<run-id>` in the solver clone before launch, so each experiment's commits are isolated;
+  reset the clone (e.g. `git checkout main`) between experiments.
+- `snapshots/hNN.diff` + `snapshots.json` — hourly working-tree diffs vs the base commit, taken from
+  outside the sandbox with a throwaway `GIT_INDEX_FILE` (never touches the agent's index). The agent
+  is not told about these and cannot read them (`runs/` is denied). They are not graded during the
+  run; use them post-hoc for the gap-vs-time curve, best-checkpoint analysis (select by dev score,
+  then grade that one checkpoint on holdout), or forensics when a late change invalidates a run.
+  `--snapshot-interval 0` disables.
 - `grade/` + `grade.json` — the authoritative rebuild + referee re-measure: the L1–L4 verdict, the mean
   gap to Z3, per-set stats, and the soundness result. `INVALID.md` appears if any answer was unsound.
 
