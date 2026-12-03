@@ -154,7 +154,7 @@ def ensure_baseline(config, base_commit, jobs=None):
                   % (src.name, bgit, base_commit[:9]), file=sys.stderr)
     except (OSError, ValueError):
         pass
-    r = subprocess.run([sys.executable, 'scripts/bench.py', 'score', str(src), '--json'],
+    r = subprocess.run([sys.executable, 'scripts/score.py', str(src), '--json'],
                        cwd=str(ROOT), stdout=subprocess.PIPE, universal_newlines=True)
     try:
         st = json.loads(r.stdout)[0]['sets']['verus']
@@ -166,6 +166,30 @@ def ensure_baseline(config, base_commit, jobs=None):
     except (ValueError, KeyError, IndexError, ZeroDivisionError):
         sys.exit('could not score the baseline in %s' % src)
     return pct, str((src / 'verus.csv').relative_to(ROOT))
+
+
+def _strip_history(solver_dir, run_dir):
+    """Replace the solver clone's history with a single import commit of the current
+    tree, so the agent cannot mine pre-run commits (or the origin URL) for hints —
+    with a rolled-back base, the newer upstream commits would be the reference
+    solution. The original .git moves into the run dir (which the sandbox hides) for
+    provenance and manual restore. Returns the import commit, or None after restoring
+    the original .git on failure."""
+    import shutil
+    saved = run_dir / 'solver-git-upstream'
+    shutil.move(str(solver_dir / '.git'), str(saved))
+
+    def g(args):
+        return subprocess.run(['git', '-C', str(solver_dir), '-c', 'user.name=referee',
+                               '-c', 'user.email=referee@smt-agent-bench',
+                               '-c', 'commit.gpgsign=false'] + args,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+    if g(['init', '-q']) and g(['add', '-A']) and g(['commit', '-q', '-m', 'import solver source']):
+        return _git(['rev-parse', 'HEAD'], solver_dir)
+    shutil.rmtree(str(solver_dir / '.git'), ignore_errors=True)
+    shutil.move(str(saved), str(solver_dir / '.git'))
+    return None
 
 
 def _make_run_branch(solver_dir, run_name):
@@ -227,8 +251,8 @@ class _Snapshotter(threading.Thread):
 
 def build_policy(solver):
     """FS allowlist: write only solvers/<solver> + results + build caches; the rest
-    of the repo (scripts, edrat-check, benchmarks, bin/z3, tools, config.env) is
-    read-only; home is denied. This is how the referee-integrity rule is enforced."""
+    of the repo (scripts, edrat-check, benchmarks, bin/z3, tools) is read-only;
+    home is denied. This is how the referee-integrity rule is enforced."""
     st = backend.claude_state_paths()
     home = Path.home()
     allow_rw = [ROOT / 'solvers' / solver, ROOT / 'results', home / '.cargo'] + st['allow_rw']
@@ -242,10 +266,15 @@ def build_policy(solver):
     # the rendered prompt is the agent's only task document: the harness docs, the hidden
     # task specs (baselines, canary strings), the agent/ harness itself (snapshots, grading),
     # and this repo's git history (which contains all of the above) are not readable
-    hidden += [ROOT / p for p in ('README.md', 'TASK.md', 'PILOT.md', 'tasks', 'agent', '.git')]
-    # the fetch scripts are referee code that needs the network; rather than telling the
-    # agent not to run them, make them invisible
-    hidden += [ROOT / 'scripts' / p for p in ('fetch_solvers.sh', 'fetch_benchmarks.sh')]
+    # config.env names the paper (arXiv id) and the benchmark/solver source repos — identity
+    # the agent could use to recall the reference solution; it only feeds the (also hidden)
+    # fetch scripts, so hide it too
+    hidden += [ROOT / p for p in ('README.md', 'TASK.md', 'PILOT.md', 'tasks', 'agent', '.git',
+                                  'config.env')]
+    # the fetch scripts are referee code that needs the network, and score.py is the
+    # referee's aggregation (its Z3 comparison may not match how runs are finally
+    # scored); rather than telling the agent not to run them, make them invisible
+    hidden += [ROOT / 'scripts' / p for p in ('fetch_solvers.sh', 'fetch_benchmarks.sh', 'score.py')]
     # the Z3 reference results are the referee's; the agent is not benchmarked against a
     # named target, so it does not get to browse them
     hidden += sorted((ROOT / 'results').glob('z3-*'))
@@ -279,14 +308,16 @@ def main():
     ap.add_argument('--tests', action='store_true', help='also run the solver test suite (L2)')
     ap.add_argument('--no-sandbox', action='store_true', help='DANGER: run the agent unconfined')
     ap.add_argument('--no-grade', action='store_true', help='skip the post-run authoritative grade')
+    ap.add_argument('--keep-solver-history', action='store_true',
+                    help='do not replace the solver clone\'s git history with a single import commit '
+                         '(the agent can then read pre-run commits and the origin URL)')
     ap.add_argument('--tag', default='t1')
     ap.add_argument('--jobs', type=int, default=None)
     a = ap.parse_args()
 
     spec_path = TASKS / ('%s.json' % a.solver)
-    instr_path = TASKS / ('%s.md' % a.solver)
-    if not spec_path.exists() or not instr_path.exists():
-        sys.exit('missing task files %s / %s' % (spec_path, instr_path))
+    if not spec_path.exists():
+        sys.exit('missing task file %s' % spec_path)
     spec = json.loads(spec_path.read_text())
     solver_dir = ROOT / 'solvers' / a.solver
     if not solver_dir.exists():
@@ -303,23 +334,30 @@ def main():
     run_dir.mkdir(parents=True, exist_ok=True)
 
     argv = backend.build_argv(model=a.model, extra=sandbox.network_cli_args(net))
-    base_commit = _git(['rev-parse', 'HEAD'], solver_dir)
+    upstream_commit = _git(['rev-parse', 'HEAD'], solver_dir)
+    base_commit = upstream_commit
+    if upstream_commit and not a.keep_solver_history:
+        base_commit = _strip_history(solver_dir, run_dir)
+        if not base_commit:
+            sys.exit('could not strip the solver history in %s (original .git restored)' % solver_dir)
     branch = _make_run_branch(solver_dir, run_dir.name) if base_commit else None
     if base_commit and not branch:
         print('  [warn] could not create run branch in %s; committing on the current branch' % solver_dir,
               file=sys.stderr)
-    baseline_pct, baseline_csv = ensure_baseline(spec['config'], base_commit, jobs=a.jobs)
-    instruction = render_instruction(spec, instr_path.read_text(), a.timeout, baseline_pct, baseline_csv)
+    baseline_pct, baseline_csv = ensure_baseline(spec['config'], upstream_commit, jobs=a.jobs)
+    instruction = render_instruction(spec, a.timeout, baseline_pct, baseline_csv)
     meta = {
         'run_id': run_dir.name, 'started_at': _utcnow().isoformat(),
         'solver': a.solver, 'config': spec['config'], 'auth_mode': auth_mode,
         'solver_branch': branch, 'snapshot_interval': a.snapshot_interval,
+        'solver_upstream_commit': upstream_commit,
+        'solver_history': 'kept' if (a.keep_solver_history or not upstream_commit) else 'stripped',
         'baseline_pct': baseline_pct, 'baseline_csv': baseline_csv,
         'backend': backend.backend_provenance(auth_mode), 'network': net,
         'sandbox': (not a.no_sandbox), 'timeout_seconds': a.timeout, 'grade_holdout': not a.no_holdout,
-        'instruction_files': ['tasks/_common.md', str(instr_path.relative_to(ROOT))],
+        'instruction_files': ['tasks/_common.md'],
         'task_spec': spec, 'argv_without_prompt': argv,
-        'provenance': _provenance(solver_dir, [TASKS / '_common.md', spec_path, instr_path], a.model),
+        'provenance': _provenance(solver_dir, [TASKS / '_common.md', spec_path], a.model),
     }
     (run_dir / 'prompt.md').write_text(instruction)   # the exact text the agent saw
     meta['dev_view_queries'] = make_dev_view()
@@ -416,25 +454,25 @@ def _fmt_budget(secs):
     return '%d minutes' % (secs // 60)
 
 
-def render_instruction(spec, specifics_md, timeout, baseline_pct=None, baseline_csv=None):
+def render_instruction(spec, timeout, baseline_pct=None, baseline_csv=None):
     """Compose the agent-visible prompt from the shared template (identical rules
-    for every solver) + this solver's spec fields + its where-to-start block.
+    for every solver) + this solver's spec fields.
     Without measured baseline values, falls back to the spec's recorded baseline
     (render previews only; a real run always passes the measured values)."""
     import re
     common = re.sub(r'^<!--.*?-->\s*', '', (TASKS / '_common.md').read_text(), count=1, flags=re.S)
-    specifics = re.sub(r'^<!--.*?-->\s*', '', specifics_md, count=1, flags=re.S).strip()
     if baseline_pct is None:
         gap = (spec.get('baseline') or {}).get('dev_mean_gap_pp')
         baseline_pct = '%.1f%%' % (100.0 - gap) if gap is not None else '(measured at launch)'
     if baseline_csv is None:
         baseline_csv = 'results/%s-dev-t60/verus.csv' % spec['config']
-    subs = {'SOLVER': spec['solver'], 'BLURB': spec.get('blurb', ''),
+    subs = {'SOLVER': spec['solver'], 'NAME': spec.get('name', spec['solver']),
+            'BLURB': spec.get('blurb', ''),
             'CONFIG': spec['config'], 'BIN': spec.get('bin', spec['solver']),
             'BUILD_CMD': spec.get('build_cmd', ''), 'TEST_CMD': spec.get('test_cmd', ''),
             'SOLVED_CONDITION': spec.get('solved_condition', ''),
             'BASELINE_PCT': baseline_pct, 'BASELINE_CSV': baseline_csv,
-            'START_HINTS': specifics, 'TIME_BUDGET': _fmt_budget(timeout)}
+            'TIME_BUDGET': _fmt_budget(timeout)}
     out = common
     for k, v in subs.items():
         out = out.replace('{{%s}}' % k, v)

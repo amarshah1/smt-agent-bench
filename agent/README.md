@@ -54,7 +54,7 @@ Auth is auto-detected: `ANTHROPIC_API_KEY` → api-key, else `CLAUDE_CODE_OAUTH_
 
 The agent's self-reported success never counts; `grade.json` decides.
 
-## Tasks — `tasks/_common.md` + `tasks/<solver>.{md,json}`
+## Tasks — `tasks/_common.md` + `tasks/<solver>.json`
 
 The agent-visible instruction is **composed** so the safety-critical rules have one source of truth:
 
@@ -62,8 +62,6 @@ The agent-visible instruction is **composed** so the safety-critical rules have 
   gap to Z3), the soundness gate (any unsound answer ⇒ score 0), writable vs frozen, the offline policy, the
   held-out firewall, the self-check recipe, the **stop criterion** (the `--timeout` budget; the agent also
   stops when it judges the task done), and the deliverables. Has `{{...}}` placeholders.
-- `tasks/<solver>.md` — only this solver's **where-to-start** block (the one prose section that genuinely
-  differs). Rendered into `{{START_HINTS}}`.
 - `tasks/<solver>.json` — the **hidden** machine spec the agent never sees: config, scored sets, baseline,
   writable/frozen paths, the per-solver fields that fill the template (`language`, `build_cmd`, `test_cmd`,
   `solved_condition`, …), and a contamination canary. Consumed by `run.py`/`grade.py`.
@@ -82,6 +80,13 @@ which sits in `solvers/z3` when Z3 was built from source, and the other agent so
 `bin/z3` reference *binary* is re-exposed read-only inside the hidden tree (the eDRAT checker uses it as an
 oracle). The grader runs outside the sandbox and uses the full `benchmarks/`.
 
+The target solver's own git history is **stripped at launch**: `run.py` moves the clone's `.git` into the
+run dir (hidden from the agent) and re-inits the repo with a single `import solver source` commit of the
+starting tree, so the agent cannot mine pre-run commits or the origin URL for hints — with a rolled-back
+base commit, the newer upstream commits would literally be the reference solution. The agent still
+commits normally on its run branch. `--keep-solver-history` opts out; restore afterwards by replacing
+`solvers/<s>/.git` with `runs/<id>/solver-git-upstream`.
+
 The rendered prompt is the agent's **only** task document: the sandbox also hides `README.md`, `TASK.md`,
 `PILOT.md`, `tasks/` (the hidden specs: baselines, canary strings), `agent/` (this harness: snapshots,
 grading), and the benchmark repo's `.git` (whose history contains all of the above). Anything the agent
@@ -92,7 +97,7 @@ delivered as a prompt, not displayed as wrapped markdown.
 ## Sandbox policy (enforced, not prose)
 
 - **Filesystem (hard, OS-enforced):** write only `solvers/<solver>` + `results/` + build caches
-  (`~/.cargo`); the whole repo is read-only (so `scripts/`, `edrat-check/`, `config.env`, `benchmarks/`,
+  (`~/.cargo`); the whole repo is read-only (so `scripts/`, `edrat-check/`, `benchmarks/`,
   `tools/`, `bin/z3` cannot be modified); `$HOME` is denied except the toolchain dirs and the `claude`
   state it needs to run. Verified: referee **reads** succeed, referee/`bin/z3`/`$HOME` **writes** fail.
 - **Network:** `--network off` (default) drops `WebFetch`/`WebSearch` and denies network-capable Bash

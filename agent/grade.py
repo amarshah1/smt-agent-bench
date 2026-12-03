@@ -74,12 +74,12 @@ def run_tests(solver, log_path=None):
 
 
 def _score_json(run_out, ref):
-    r = _run([sys.executable, os.path.join('scripts', 'bench.py'), 'score', run_out,
+    r = _run([sys.executable, os.path.join('scripts', 'score.py'), run_out,
               '--ref', ref, '--json'])
     try:
         return json.loads(r.stdout)[0]
     except (json.JSONDecodeError, IndexError, KeyError):
-        raise RuntimeError('bench.py score failed:\n' + r.stdout[-1200:])
+        raise RuntimeError('score.py failed:\n' + r.stdout[-1200:])
 
 
 def reference(split, timeout, jobs=None):

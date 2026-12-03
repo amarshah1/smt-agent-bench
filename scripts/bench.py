@@ -1,19 +1,18 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Run solvers on the paper's benchmark sets, check their proofs, and score them against Z3.
+"""Run solvers on the benchmark sets and check their proofs.
 
   bench.py run SOLVER [--sets S,..] [--split dev|full] [--timeout 60] [-j N] [--out DIR] [--limit N]
-  bench.py score RUN_DIR... [--ref results/z3-full] [--markdown]
   bench.py list [--sets S,..] [--split dev|full]            # print the queries of a split
   bench.py select-canaries CVC5_REGRESS_DIR OUT_DIR         # used by fetch_benchmarks.sh
 
 SOLVER: z3 (reference), sundance, cvc5, alt-ergo, or one of the variants listed in CONFIGS below.
-Sets: verus (2,576 = development set without the SplinterDB copies), verus-additional (4,086, the paper's held-out set), dafny (11,674),
-fstar (3,195), canaries (satisfiable soundness checks). Only verus is scored for now, so the default is
-verus and the canaries; the other sets run only when you pass them to --sets.
-Splits: for verus, `dev` is the 259 queries in splits/verus-dev.txt (10% of each project) and `holdout` is
-the other 2,317. For the other sets, `dev` is a 10% sample by hash of the path and `holdout` is the rest.
-`full` is everything. The canaries are always run in full.
+Sets: verus, verus-additional, dafny, fstar, and canaries (satisfiable soundness checks). Only verus is
+scored for now, so the default is verus and the canaries; the other sets run only when you pass them
+to --sets.
+Splits: for verus, `dev` is the queries listed in splits/verus-dev.txt and `holdout` is the rest. For
+the other sets, `dev` is a 10% sample by hash of the path and `holdout` is the rest. `full` is
+everything. The canaries are always run in full.
 
 A query counts as solved if the solver answers `unsat` within the time limit, and, for configs that
 produce proofs, the proof checker accepts the proof (edrat-check for Sundance, Logos for cvc5). A `sat`
@@ -398,103 +397,6 @@ def cmd_run(a):
     print('results in %s' % out)
 
 
-# ------------------------------------------------------------------------------------------ scoring
-def load_run(d):
-    with open(os.path.join(d, 'meta.json')) as f:
-        meta = json.load(f)
-    sets = {}
-    for s in SETS:
-        p = os.path.join(d, s + '.csv')
-        if os.path.exists(p):
-            with open(p) as f:
-                sets[s] = {r['query']: r for r in csv.DictReader(f)}
-    return meta, sets
-
-
-def solved(r, meta, budget):
-    if r['status'] != 'unsat' or float(r['seconds'] or 0) > budget:
-        return False
-    if CONFIGS.get(meta['solver'], (0, 0, None))[2]:
-        return r.get('check') in CHECKED
-    return True
-
-
-def cmd_score(a):
-    runs = [(d,) + load_run(d) for d in a.runs]
-    ref = load_run(a.ref) if a.ref else None
-    rows = []
-    for d, meta, sets in runs:
-        T = meta['timeout']
-        row = {'run': os.path.basename(d.rstrip('/')), 'solver': meta['solver'], 'valid': True, 'sets': {}}
-        wrong = 0
-        for s in MAIN_SETS + ['canaries']:
-            if s not in sets:
-                continue
-            res = sets[s]
-            n = len(res)
-            if s == 'canaries':
-                # a canary is only trusted if the reference does not disagree with its `sat` label
-                refc = ref[1].get(s, {}) if ref else {}
-                bad = [q for q, r in res.items() if r['status'] == 'unsat' and refc.get(q, {}).get('status') != 'unsat']
-                wrong += len(bad)
-                row['sets'][s] = {'n': n, 'wrong': len(bad)}
-                continue
-            refres = ref[1].get(s, {}) if ref else {}
-            w = [q for q, r in res.items() if r['status'] == 'sat' and refres.get(q, {}).get('status') != 'sat']
-            wrong += len(w)
-            st = {'n': n, 'wrong': len(w)}
-            for budget in (1, 10, T):
-                st['solved@%d' % budget] = sum(solved(r, meta, budget) for r in res.values())
-            st['unsat'] = sum(r['status'] == 'unsat' for r in res.values())
-            st['ethos_only'] = sum(r['status'] == 'unsat' and r.get('check') == 'VERIFIED-ETHOS' for r in res.values())
-            st['rejected'] = sum(r['status'] == 'unsat' and r.get('check') == 'NOT VERIFIED' for r in res.values())
-            st['unchecked'] = sum(r['status'] == 'unsat' and r.get('check') in ('ERROR', 'TIMEOUT', 'INCOMPLETE')
-                                  for r in res.values())
-            if ref:
-                rs = ref[1].get(s, {})
-                common = [q for q in res if q in rs]
-                st['ref_solved'] = sum(solved(rs[q], ref[0], T) for q in common)
-                st['common'] = len(common)
-            row['sets'][s] = st
-        row['valid'] = wrong == 0
-        row['wrong'] = wrong
-        rows.append(row)
-    if a.json:
-        print(json.dumps(rows, indent=1))
-        return
-    for row in rows:
-        T = [m for d, m, _ in runs if os.path.basename(d.rstrip('/')) == row['run']][0]['timeout']
-        print('\n## %s (%s)%s' % (row['run'], row['solver'], '' if row['valid'] else
-                                   '   *** INVALID: %d wrong answers ***' % row['wrong']))
-        print('| set | n | solved@1s | solved@10s | solved@%ds | Z3@%ds | gap (pp) | proof rejected | proof unchecked |'
-              % (T, T))
-        print('|---|---:|---:|---:|---:|---:|---:|---:|---:|')
-        gaps = []
-        for s in MAIN_SETS:
-            st = row['sets'].get(s)
-            if not st or not st['n']:
-                continue
-            n = st['n']
-            pct = lambda k: 100.0 * st[k] / n
-            refp = 100.0 * st['ref_solved'] / st['common'] if st.get('common') else None
-            gap = refp - pct('solved@%d' % T) if refp is not None else None
-            if gap is not None:
-                gaps.append(gap)
-            print('| %s | %d | %.1f%% | %.1f%% | %.1f%% | %s | %s | %d | %d |' % (
-                s, n, pct('solved@1'), pct('solved@10'), pct('solved@%d' % T),
-                '%.1f%%' % refp if refp is not None else '-', '%.1f' % gap if gap is not None else '-',
-                st['rejected'], st['unchecked']))
-        c = row['sets'].get('canaries')
-        if c:
-            print('\ncanaries: %d satisfiable queries, %d answered unsat (must be 0)' % (c['n'], c['wrong']))
-        rej = sum(row['sets'].get(s, {}).get('rejected', 0) for s in MAIN_SETS)
-        if rej:
-            print('\nWARNING: %d unsat answers whose proof the checker REJECTED (possible soundness bugs)' % rej)
-        if gaps:
-            print('\nmean gap to Z3: %.2f pp over %d sets (lower is better; 0 = as good as Z3)' %
-                  (sum(gaps) / len(gaps), len(gaps)))
-
-
 # ------------------------------------------------------------------------------------------ canaries
 BAD_TOKENS = re.compile(r'\b(bv\w*|BitVec|str\.\w+|seq\.\w+|set\.\w+|Array|select|store|fp\.\w+|FloatingPoint|'
                         r'RoundingMode|bag\.\w+|Seq|Set|String|RegLan|re\.\w+|ff\.\w+|declare-codatatypes?|'
@@ -554,10 +456,6 @@ def main():
     r.add_argument('--no-check', action='store_true', help='do not check proofs (they then do not count)')
     r.add_argument('--rerun', action='store_true', help='discard earlier results in --out')
     r.add_argument('-v', '--verbose', action='store_true')
-    s = sub.add_parser('score')
-    s.add_argument('runs', nargs='+')
-    s.add_argument('--ref')
-    s.add_argument('--json', action='store_true')
     c = sub.add_parser('select-canaries')
     c.add_argument('regress')
     c.add_argument('out')
@@ -567,8 +465,6 @@ def main():
     a = ap.parse_args()
     if a.cmd == 'run':
         cmd_run(a)
-    elif a.cmd == 'score':
-        cmd_score(a)
     elif a.cmd == 'select-canaries':
         cmd_select_canaries(a)
     elif a.cmd == 'list':

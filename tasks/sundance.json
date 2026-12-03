@@ -1,5 +1,6 @@
 {
   "solver": "sundance",
+  "name": "Sundance",
   "config": "sundance",
   "language": "Rust, ~14k lines",
   "blurb": "Sundance is an SMT solver for program verification, written in Rust (~14k lines), with support for uninterpreted functions, datatypes, linear integer arithmetic, and quantifier instantiation; it emits eDRAT proofs for its `unsat` answers.",

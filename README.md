@@ -34,7 +34,7 @@ python3 scripts/bench.py run z3 --split dev        # the reference
 python3 scripts/bench.py run sundance --split dev
 python3 scripts/bench.py run cvc5 --split dev
 python3 scripts/bench.py run alt-ergo --split dev
-python3 scripts/bench.py score results/*-dev-t60 --ref results/z3-dev-t60
+python3 scripts/score.py results/*-dev-t60 --ref results/z3-dev-t60
 ```
 
 The machine needs GCC >= 10 (for cvc5), glibc >= 2.39 (for the Z3 release binary), Rust, opam, and elan
@@ -112,7 +112,8 @@ The newest versions start in a different place:
 ```
 config.env                 every upstream URL / ref
 scripts/fetch_benchmarks.sh, fetch_solvers.sh, docker.sh
-scripts/bench.py           run / score / list / select-canaries
+scripts/bench.py           run / list / select-canaries
+scripts/score.py           referee-only aggregation (hidden from agents)
 scripts/prep_smtlib.py     z3-dialect -> standard SMT-LIB for Alt-Ergo
 edrat-check/               the eDRAT proof checker and its tests
 TASK.md                    the prompt for the agents

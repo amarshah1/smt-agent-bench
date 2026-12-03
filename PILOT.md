@@ -73,7 +73,7 @@ Confirms the published numbers hold on this machine before attributing any chang
 ```sh
 python3 scripts/bench.py run sundance --split dev
 python3 scripts/bench.py run cvc5 --split dev
-python3 scripts/bench.py score results/*-dev-t60 --ref results/z3-dev-t60
+python3 scripts/score.py results/*-dev-t60 --ref results/z3-dev-t60
 ```
 
 Expected on the dev split (60 s): Sundance ~82.6% solved (gap ~17.8 pp), cvc5 ~89.6% (gap ~10.4 pp),

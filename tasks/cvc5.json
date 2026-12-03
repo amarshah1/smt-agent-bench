@@ -1,5 +1,6 @@
 {
   "solver": "cvc5",
+  "name": "cvc5",
   "config": "cvc5",
   "language": "C++",
   "blurb": "cvc5 is an industrial-strength SMT solver written in C++, supporting a broad range of theories and quantified reasoning, with fine-grained proof production.",

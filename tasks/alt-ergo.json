@@ -1,5 +1,6 @@
 {
   "solver": "alt-ergo",
+  "name": "Alt-Ergo",
   "config": "alt-ergo",
   "language": "OCaml",
   "blurb": "Alt-Ergo is an SMT solver written in OCaml and aimed at program verification, with native support for quantifiers with triggers, uninterpreted functions, arithmetic, and algebraic datatypes.",

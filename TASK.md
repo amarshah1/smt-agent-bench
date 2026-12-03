@@ -21,7 +21,7 @@ The harness is already built (see README.md). Check that these commands work bef
 ```sh
 python3 scripts/bench.py run z3 --split dev             # reference results (do this once)
 python3 scripts/bench.py run <config> --split dev       # your baseline
-python3 scripts/bench.py score results/<config>-dev-t60 --ref results/z3-dev-t60
+python3 scripts/score.py results/<config>-dev-t60 --ref results/z3-dev-t60
 ```
 
 After you change the solver, rebuild it with `scripts/fetch_solvers.sh <solver>`. This keeps your edits;

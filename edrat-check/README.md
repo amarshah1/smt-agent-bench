@@ -3,8 +3,7 @@
 An independent checker for the eDRAT proofs that Sundance writes (`sundance-smt --proof=FILE`). It is a
 single Python file with no dependencies beyond the standard library (Python >= 3.7). It needs `drat-trim`
 for the propositional part, and an SMT solver (Z3 by default) as an oracle for small quantifier-free
-lemmas. The paper's checker, Valido, is not open source. This checker was written from the proof format
-that Sundance emits (`src/proof/` in Sundance), not from Valido.
+lemmas. This checker was written from the proof format that Sundance emits (`src/proof/` in Sundance).
 
 ```sh
 edrat_check.py QUERY.smt2 PROOF.edrat --drat-trim bin/drat-trim --oracle-bin bin/z3 [--timeout 600] [-v]
