@@ -52,6 +52,27 @@ ARCHIVE_REPOS = {
 IMPORT_MESSAGE = 'import solver source'
 
 
+def archive_url(solver, url=None):
+    """The archive repo for SOLVER: URL if given, else ARCHIVE_URL_<SOLVER>, else ARCHIVE_REPOS.
+    Raises ArchiveError for a solver without one."""
+    url = url or os.environ.get('ARCHIVE_URL_%s' % solver.upper().replace('-', '_')) or ARCHIVE_REPOS.get(solver)
+    if not url:
+        raise ArchiveError('no archive repo for solver %r: add it to ARCHIVE_REPOS in agent/archive.py '
+                           'or set ARCHIVE_URL_%s' % (solver, solver.upper().replace('-', '_')))
+    return url
+
+
+def check_push_target(solver, url=None):
+    """Fail early (before a long run) if --push could not work: no archive repo for the solver, or
+    the repo cannot be reached with this machine's git credentials. Returns the URL."""
+    url = archive_url(solver, url)
+    r = subprocess.run(['git', 'ls-remote', '--heads', url], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                       universal_newlines=True, env=dict(os.environ, GIT_TERMINAL_PROMPT='0'), timeout=120)
+    if r.returncode != 0:
+        raise ArchiveError('cannot reach archive repo %s: %s' % (url, r.stderr.strip()[-300:]))
+    return url
+
+
 class ArchiveError(RuntimeError):
     pass
 
@@ -118,7 +139,7 @@ def push_branch(run_id, url=None, dry_run=False):
     the upstream base commit. Fast-forward only. Returns a summary dict."""
     meta = load_meta(run_id)
     solver = meta['solver']
-    url = url or os.environ.get('ARCHIVE_URL_%s' % solver.upper().replace('-', '_')) or ARCHIVE_REPOS[solver]
+    url = archive_url(solver, url)
     base = meta.get('solver_upstream_commit')
     if not base:
         raise ArchiveError('meta.json has no solver_upstream_commit')

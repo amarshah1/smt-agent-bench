@@ -509,6 +509,17 @@ def finish(a, run_dir, meta, solver_dir, base_commit, auth_mode, snapper, sessio
     print('  artifacts in %s' % run_dir)
 
 
+def _check_push(a, solver):
+    """With --push, make sure the archive repo exists and is reachable before the run starts."""
+    if not a.push:
+        return
+    from agent import archive
+    try:
+        print('  --push: archive repo %s' % archive.check_push_target(solver))
+    except (archive.ArchiveError, subprocess.SubprocessError) as e:
+        sys.exit('--push: %s' % e)
+
+
 def _wrap(a, argv, policy, meta):
     if a.no_sandbox:
         return argv
@@ -564,6 +575,7 @@ def resume_main(a):
     solver = meta['solver']
     solver_dir = ROOT / 'solvers' / solver
     a.no_sandbox = not meta.get('sandbox', True)   # same confinement as the original launch
+    _check_push(a, solver)
     used = meta.get('agent_seconds', meta.get('elapsed_seconds')) or 0
     budget = meta['timeout_seconds'] - used
     if budget < 120:
@@ -662,6 +674,7 @@ def main():
         return resume_main(a)
     if not a.solver:
         ap.error('--solver is required (or --resume-run RUN_ID)')
+    _check_push(a, a.solver)
 
     spec_path = TASKS / ('%s.json' % a.solver)
     if not spec_path.exists():

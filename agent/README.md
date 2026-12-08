@@ -52,8 +52,11 @@ Per-session details are in `sessions.json` and `meta.json` (`agent_sessions`, `a
 ### Archiving a run
 
 - **Branch:** `python3 -m agent.archive push <run-id>` (or `run.py --push`) pushes the agent's commits as
-  `agent/<run-id>` to the solver's archive repo (`ARCHIVE_REPOS` in `archive.py`; override with
-  `ARCHIVE_URL_<SOLVER>`). The commits are replayed onto the real upstream base commit, so the branch
+  `agent/<run-id>` to the solver's archive repo (`ARCHIVE_REPOS` in `archive.py`: cvc5 →
+  `LeyiCui-Angel/cvc5-smtbench`, sundance → `LeyiCui-Angel/sundance-smtbench`, alt-ergo →
+  `LeyiCui-Angel/alt-ergo-smtbench`; override with `ARCHIVE_URL_<SOLVER>`). With `--push`, `run.py`
+  checks at launch that the solver has an archive repo and that it is reachable, and refuses to start
+  otherwise. The commits are replayed onto the real upstream base commit, so the branch
   reads as normal commits on top of the archive's `main`. After a resume, pushing again appends the new
   commits to the same branch (fast-forward; nothing is force-pushed). `--dry-run` builds without pushing.
 - **Run record:** `python3 -m agent.archive zip <run-id>` (or `run.py --zip`) writes `runs/<run-id>.zip`
