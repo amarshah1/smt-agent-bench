@@ -6,6 +6,7 @@ zip the run record (uploading the zip is up to the operator).
   python3 -m agent.archive push    RUN_ID [--url URL]   # branch agent/<run-id> -> archive repo
   python3 -m agent.archive zip     RUN_ID               # -> prints the path of runs/<run-id>.zip
   python3 -m agent.archive restore-solver RUN_ID        # put the solver clone back at its base
+                                                        # (agent.run does this itself; see retire())
 
 Launching with `agent.run ... --push --zip` does both automatically at the end of that run, after
 grading; the commands above do them for any run afterwards, by run id.
@@ -221,28 +222,131 @@ def push_branch(run_id, url=None, dry_run=False):
         shutil.rmtree(str(tmp), ignore_errors=True)
 
 
-def restore_solver(run_id, force=False):
-    """Put the solver clone back at the run's upstream base commit with its real history; the
-    agent's repo moves to runs/<id>/solver-git-agent (the run can still be resumed or pushed)."""
-    meta = load_meta(run_id)
-    run_dir = RUNS / run_id
-    sdir = ROOT / 'solvers' / meta['solver']
-    live = sdir / '.git'
+def clone_owner(solver):
+    """Which run's agent repo is the solver clone right now? None if the clone holds the upstream
+    history (no run in it). Raises ArchiveError if it is an agent repo of an unknown run."""
+    live = ROOT / 'solvers' / solver / '.git'
     if not _is_import_repo(live):
-        return 'solver clone is not the agent repo of this run; nothing to do'
+        return None
+    heads = _git(['for-each-ref', '--format=%(refname:short)', 'refs/heads/agent/'], gitdir=live, check=False) or ''
+    cands = [h[len('agent/'):] for h in heads.split() if (RUNS / h[len('agent/'):] / 'meta.json').exists()]
+    root = _git(['rev-list', '--max-parents=0', 'HEAD'], gitdir=live).splitlines()[-1]
+    for c in cands:
+        m = load_meta(c)
+        if m.get('solver') == solver and m.get('solver_import_commit') in (None, root):
+            return c
+    raise ArchiveError('solvers/%s holds an agent repo that matches no run under runs/; move it aside by hand'
+                       % solver)
+
+
+def run_active(run_id, solver=None):
+    """True if an agent.run/agent.grade process is working on RUN_ID (or, with SOLVER, any run of
+    that solver): its lock file names a live pid, or a live process's command line names it."""
+    lock = RUNS / run_id / '.agent-run.pid' if run_id else None
+    if lock and lock.exists():
+        try:
+            os.kill(int(lock.read_text().split()[0]), 0)
+            return True
+        except (ValueError, OSError):
+            pass
+    proc = Path('/proc')
+    if not proc.is_dir():
+        return False
+    me = {os.getpid(), os.getppid()}
+    for p in proc.iterdir():
+        if not p.name.isdigit() or int(p.name) in me:
+            continue
+        try:
+            argv = (p / 'cmdline').read_bytes().decode(errors='replace').split('\0')
+        except OSError:
+            continue
+        if not any(x in ('agent.run', 'agent.grade') for x in argv):
+            continue
+        if run_id and run_id in ' '.join(argv):
+            return True
+        if solver and any(argv[i] == '--solver' and argv[i + 1:i + 2] == [solver] for i in range(len(argv))):
+            return True
+    return False
+
+
+def retire(run_id, push=False, log=print):
+    """Take a run's agent repo out of the solver clone without losing anything, and put the clone
+    back at the run's upstream base commit (real history). Used before a new run starts and before
+    another run is resumed; also `archive restore-solver`.
+
+    - refuses while the run is still running;
+    - uncommitted work is saved first: as a commit on refs/wip/<timestamp> in the agent repo and as
+      runs/<id>/uncommitted-<timestamp>.diff;
+    - checks that the run's commits are on its archive branch; if not, pushes them when PUSH,
+      otherwise warns (they stay in runs/<id>/solver-git-agent, and `archive push` works later);
+    - the agent repo moves to runs/<id>/solver-git-agent (never deleted; the run can still be
+      resumed, pushed or zipped). Returns a summary dict, also written to runs/<id>/retired.json."""
+    import datetime
+    meta = load_meta(run_id)
+    solver = meta['solver']
+    run_dir = RUNS / run_id
+    sdir = ROOT / 'solvers' / solver
+    live = sdir / '.git'
+    if clone_owner(solver) != run_id:
+        return {'run': run_id, 'note': 'solver clone is not this run\'s agent repo; nothing to do'}
+    if run_active(run_id):
+        raise ArchiveError('run %s is still running; not touching its solver clone' % run_id)
     up = run_dir / 'solver-git-upstream'
     if not up.exists():
-        raise ArchiveError('missing %s' % up)
-    if _git(['status', '--porcelain'], cwd=sdir) and not force:
-        raise ArchiveError('the agent left uncommitted changes in %s (they are in runs/%s/patch.diff); '
-                           'pass --force to discard them from the working tree' % (sdir, run_id))
+        raise ArchiveError('missing %s (the upstream history of solvers/%s)' % (up, solver))
+    ts = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+    out = {'run': run_id, 'at': ts}
+    if _git(['status', '--porcelain'], cwd=sdir):
+        # snapshot the whole working tree (incl. untracked, minus ignored) without touching the agent's index
+        idx = run_dir / ('.retire-index-%s' % ts)
+        env = dict(os.environ, GIT_INDEX_FILE=str(idx))
+        try:
+            _git(['add', '-A'], cwd=sdir, env=env)
+            tree = _git(['write-tree'], cwd=sdir, env=env)
+            diff = subprocess.run(['git', 'diff', '--cached', 'HEAD'], cwd=str(sdir), env=env,
+                                  stdout=subprocess.PIPE, universal_newlines=True).stdout
+        finally:
+            if idx.exists():
+                idx.unlink()
+        cenv = dict(os.environ, GIT_AUTHOR_NAME='referee', GIT_AUTHOR_EMAIL='referee@smt-agent-bench',
+                    GIT_COMMITTER_NAME='referee', GIT_COMMITTER_EMAIL='referee@smt-agent-bench')
+        wip = _git(['commit-tree', tree, '-p', 'HEAD', '-m', 'uncommitted agent work, saved at %s' % ts],
+                   cwd=sdir, env=cenv)
+        _git(['update-ref', 'refs/wip/%s' % ts, wip], cwd=sdir)
+        (run_dir / ('uncommitted-%s.diff' % ts)).write_text(diff)
+        out['uncommitted_saved'] = {'ref': 'refs/wip/%s' % ts, 'commit': wip, 'diff': 'uncommitted-%s.diff' % ts}
+        log('  [retire] %s: saved uncommitted work as refs/wip/%s and %s' % (run_id, ts, out['uncommitted_saved']['diff']))
+    try:
+        st = push_branch(run_id, dry_run=not push)
+        out['push'] = st
+        if st.get('new_commits') and not st.get('pushed'):
+            log('  [retire] WARNING: %d commit(s) of %s are not on %s (branch %s). They are kept in '
+                'runs/%s/solver-git-agent; push them with: python3 -m agent.archive push %s'
+                % (st['new_commits'], run_id, st['url'], st['branch'], run_id, run_id))
+        elif st.get('pushed'):
+            log('  [retire] pushed %d commit(s) of %s to %s' % (st['new_commits'], run_id, st['branch']))
+    except (ArchiveError, KeyError) as e:
+        out['push'] = {'error': str(e)}
+        log('  [retire] WARNING: could not check/push the archive branch of %s: %s' % (run_id, e))
     dest = run_dir / 'solver-git-agent'
-    if dest.exists():
-        raise ArchiveError('%s already exists' % dest)
+    n = 1
+    while dest.exists():   # never overwrite an earlier copy
+        dest = run_dir / ('solver-git-agent.%d' % n)
+        n += 1
     shutil.move(str(live), str(dest))
     shutil.move(str(up), str(live))
     _git(['checkout', '-q', '-f', meta['solver_upstream_commit']], cwd=sdir)
-    return 'solver clone back at %s; agent repo kept in %s' % (meta['solver_upstream_commit'][:10], dest)
+    _git(['clean', '-q', '-fd'], cwd=sdir)   # agent-created files (saved above); ignored build dirs stay
+    out.update({'agent_repo': str(dest.relative_to(ROOT)), 'clone_at': meta['solver_upstream_commit']})
+    (run_dir / 'retired.json').write_text(json.dumps(out, indent=2))
+    log('  [retire] %s: agent repo moved to %s; solvers/%s back at %s'
+        % (run_id, out['agent_repo'], solver, meta['solver_upstream_commit'][:10]))
+    return out
+
+
+def restore_solver(run_id, push=False):
+    """CLI: retire a run's agent repo by hand (see retire)."""
+    return retire(run_id, push=push)
 
 
 def _iter_files(root):
@@ -290,7 +394,7 @@ def main():
     ap.add_argument('run_id')
     ap.add_argument('--url', help='archive repo URL (default: ARCHIVE_REPOS[solver])')
     ap.add_argument('--dry-run', action='store_true', help='push: build the branch but do not push')
-    ap.add_argument('--force', action='store_true', help='restore-solver: discard uncommitted agent changes')
+    ap.add_argument('--push', action='store_true', help='restore-solver: push unpushed commits first')
     a = ap.parse_args()
     run_id = a.run_id.rstrip('/').split('/')[-1]
     try:
@@ -299,7 +403,7 @@ def main():
         elif a.action == 'zip':
             print(zip_run(run_id))
         else:
-            print(restore_solver(run_id, a.force))
+            print(json.dumps(restore_solver(run_id, a.push), indent=2))
     except ArchiveError as e:
         sys.exit('archive: %s' % e)
 

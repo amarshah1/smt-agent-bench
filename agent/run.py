@@ -507,6 +507,54 @@ def finish(a, run_dir, meta, solver_dir, base_commit, auth_mode, snapper, sessio
             print('  [archive] zip failed: %s' % e)
         (run_dir / 'meta.json').write_text(json.dumps(meta, indent=2))
     print('  artifacts in %s' % run_dir)
+    _unlock(run_dir)
+
+
+def archive_run_active(run_id, solver=None):
+    from agent import archive
+    return archive.run_active(run_id, solver)
+
+
+def _lock(run_dir):
+    """Mark the run as in progress (archive.run_active), so it is never retired under the agent."""
+    (run_dir / '.agent-run.pid').write_text('%d\n' % os.getpid())
+
+
+def _unlock(run_dir):
+    try:
+        (run_dir / '.agent-run.pid').unlink()
+    except OSError:
+        pass
+
+
+def prepare_solver(a, solver_dir, run_dir):
+    """A new experiment always starts from the unmodified solver at its base commit, freshly built:
+    if an earlier run's agent repo is still in the clone, retire it first (archive.retire: refuses
+    while that run is running, saves uncommitted work, pushes or warns about unpushed commits, and
+    keeps the repo in that run's dir); then require a clean base and rebuild bin/<solver> from it."""
+    from agent import archive
+    solver = solver_dir.name
+    try:
+        owner = archive.clone_owner(solver)
+        if owner:
+            archive.retire(owner, push=a.push)
+    except archive.ArchiveError as e:
+        _unlock(run_dir)
+        sys.exit('cannot free solvers/%s for a new run: %s' % (solver, e))
+    if archive.run_active(None, solver):
+        _unlock(run_dir)
+        sys.exit('another agent.run/agent.grade process is working on %s; not rebuilding it under it' % solver)
+    dirty = _git(['status', '--porcelain', '--untracked-files=no'], solver_dir)
+    if dirty:
+        _unlock(run_dir)
+        sys.exit('solvers/%s has local changes to tracked files; a new run must start from a clean base '
+                 'commit (commit or discard them):\n%s' % (solver, dirty))
+    print('  rebuilding %s from its base commit %s ...'
+          % (solver, _git(['rev-parse', '--short', 'HEAD'], solver_dir)), flush=True)
+    b = grading.rebuild(solver, str(run_dir / 'solver-build.log'), a.jobs)
+    if not b['ok']:
+        _unlock(run_dir)
+        sys.exit('building the base solver failed; see %s/solver-build.log' % run_dir)
 
 
 def _check_push(a, solver):
@@ -547,12 +595,23 @@ def _legacy_migrate(run_id, meta):
             print('  [resume] copied session %s from ~/.claude into the run state dir' % sid)
 
 
-def _ensure_agent_repo(solver_dir, run_dir):
-    """Make the solver clone the agent's repo again if restore-solver swapped it out."""
+def _ensure_agent_repo(solver_dir, run_dir, a):
+    """For a resume: keep the solver clone as it is if it is this run's agent repo. Otherwise
+    retire whatever run is in it (archive.retire: nothing is lost), swap this run's repo back in,
+    and rebuild it, before the agent's clock starts."""
     import shutil
     from agent import archive
-    if archive._is_import_repo(solver_dir / '.git'):
-        return
+    solver = solver_dir.name
+    try:
+        owner = archive.clone_owner(solver)
+        if owner == run_dir.name:
+            print('  [resume] solver clone is this run\'s repo (HEAD %s); keeping it and its build'
+                  % _git(['rev-parse', '--short', 'HEAD'], solver_dir))
+            return
+        if owner:
+            archive.retire(owner, push=a.push)
+    except archive.ArchiveError as e:
+        sys.exit('cannot free solvers/%s for the resume: %s' % (solver, e))
     agent = run_dir / 'solver-git-agent'
     if not agent.exists():
         sys.exit('the solver clone is not this run\'s repo and %s does not exist' % agent)
@@ -564,8 +623,11 @@ def _ensure_agent_repo(solver_dir, run_dir):
     shutil.move(str(solver_dir / '.git'), str(up))
     shutil.move(str(agent), str(solver_dir / '.git'))
     subprocess.run(['git', '-C', str(solver_dir), 'reset', '-q', '--hard', 'HEAD'], check=True)
-    print('  [resume] solver clone switched back to the agent repo (HEAD %s)'
-          % _git(['rev-parse', '--short', 'HEAD'], solver_dir))
+    print('  [resume] solver clone switched back to the agent repo (HEAD %s); rebuilding it ...'
+          % _git(['rev-parse', '--short', 'HEAD'], solver_dir), flush=True)
+    b = grading.rebuild(solver, str(run_dir / 'solver-build-resume.log'), a.jobs)
+    if not b['ok']:
+        sys.exit('rebuilding the agent\'s solver failed; see %s/solver-build-resume.log' % run_dir)
 
 
 def resume_main(a):
@@ -592,7 +654,10 @@ def resume_main(a):
     for w in warnings:
         print('  [auth] %s' % w, file=sys.stderr)
     meta['_resume_sid'] = sid
-    _ensure_agent_repo(solver_dir, run_dir)
+    if archive_run_active(run_id):
+        sys.exit('run %s is still running' % run_id)
+    _ensure_agent_repo(solver_dir, run_dir, a)
+    _lock(run_dir)
     base_commit = _git(['rev-list', '--max-parents=0', 'HEAD'], solver_dir)
     _legacy_migrate(run_id, meta)
     meta.pop('_resume_sid', None)
@@ -694,6 +759,8 @@ def main():
     run_dir = RUNS / ('%s-%s-%s-%s' % (ts, model_tag, a.solver, a.tag))
     run_dir.mkdir(parents=True, exist_ok=True)
     run_id = run_dir.name
+    _lock(run_dir)
+    prepare_solver(a, solver_dir, run_dir)
 
     extra = list(sandbox.network_cli_args(net)) + (['--effort', a.effort] if a.effort else [])
     argv = backend.build_argv(model=a.model, extra=extra)

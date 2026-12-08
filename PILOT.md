@@ -110,13 +110,11 @@ launcher has already exited, `python3 -m agent.run --resume-run <run-id> --push`
 the rest of its budget and grades it again (see agent/README.md, "Resuming after API errors").
 
 `run.py` replaces the solver clone's history with a one-commit repo and the agent commits on branch
-`agent/<run-id>` there. **Between experiments, put the clone back at its base and rebuild it**, so the
-next run starts from the unmodified solver and `bin/<solver>` is not the previous agent's build:
-
-```sh
-python3 -m agent.archive restore-solver <run-id>     # real history back, clone at the base commit
-JOBS=32 scripts/fetch_solvers.sh <solver>            # rebuild the unmodified solver
-```
+`agent/<run-id>` there. Nothing needs resetting between experiments: a new run moves the previous
+run's repo into its run dir (saving any uncommitted work, and pushing its commits with `--push` or
+warning if they are not pushed), restores the clone's real history at the base commit, and rebuilds
+`bin/<solver>` from it before the agent starts. A resume keeps the clone if it is still that run's repo
+(see agent/README.md, "Solver clone between runs").
 
 ## 8. Archiving runs
 

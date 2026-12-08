@@ -43,8 +43,9 @@ at most 15 min) and runs `claude --resume <session>` with a short notice: when i
 budget is left, and the new deadline. Only agent time counts against `--timeout`; outages and waits do
 not. Up to `--max-resumes` (default 5) per launch. A session that ends normally (the agent decides it is
 done) or on the budget is never resumed. If the launcher itself is gone (e.g. all retries
-failed, or the machine rebooted), `--resume-run <run-id>` continues the run later: it switches the solver
-clone back to the agent's repo if `archive restore-solver` swapped it out, restores the agent's
+failed, or the machine rebooted), `--resume-run <run-id>` continues the run later: if the solver clone is still this run's
+repo it is kept as is (with its build); otherwise whatever run is in the clone is retired (see "Solver
+clone between runs"), this run's repo is swapped back in and rebuilt before the clock starts. It restores the agent's
 `results/` entries (it refuses runs that did not end on an API error), keeps the previous grade as `grade.pre-resume-N.json`, and grades again at the end.
 Per-session details are in `sessions.json` and `meta.json` (`agent_sessions`, `agent_seconds`,
 `resumes`). An expired credential cannot be fixed by resuming: export a fresh key and use `--resume-run`.
@@ -66,9 +67,26 @@ Per-session details are in `sessions.json` and `meta.json` (`agent_sessions`, `a
   out the upstream solver history, the agent's `/tmp` scratch (can be GBs) and stored credentials.
 - `--push` and `--zip` are launch flags: they act at the end of that run, after grading. For an earlier
   run, use the `archive` commands with its run id (the directory name under `runs/`).
-- **Between experiments:** `python3 -m agent.archive restore-solver <run-id>` puts the solver clone back at
-  the base commit with its real history (the agent repo moves to `runs/<run-id>/solver-git-agent`); then
-  rebuild (`scripts/fetch_solvers.sh <solver>`) so `bin/<solver>` is the unmodified solver again.
+
+### Solver clone between runs (automatic)
+
+`run.py` replaces the solver clone's history with a one-commit repo and the agent commits on branch
+`agent/<run-id>` there; that repo stays in `solvers/<solver>` after the run. A **new run** always starts
+from the unmodified solver: if an earlier run's repo is still in the clone, `run.py` *retires* it first,
+then checks that the clone is clean at its base commit and rebuilds `bin/<solver>` from it
+(`runs/<id>/solver-build.log`). Retiring (`archive.retire`) never loses anything:
+
+- it refuses while that run is still in progress (its `.agent-run.pid` lock, or a live `agent.run`/
+  `agent.grade` process naming it), and a new run refuses to rebuild a solver another process is using;
+- uncommitted agent work is saved as a commit on `refs/wip/<timestamp>` in the agent repo and as
+  `runs/<old-id>/uncommitted-<timestamp>.diff`;
+- it checks that the old run's commits are on its archive branch: with `--push` it pushes any that are
+  missing; without, it prints a warning (and records it in `runs/<old-id>/retired.json`);
+- the agent repo moves to `runs/<old-id>/solver-git-agent` (never overwritten or deleted), and the clone
+  gets its real history back at the old run's base commit. The old run can still be pushed, zipped or
+  resumed later.
+
+`python3 -m agent.archive restore-solver <run-id> [--push]` does the same by hand.
 
 Auth is auto-detected: `ANTHROPIC_API_KEY` → api-key, else `CLAUDE_CODE_OAUTH_TOKEN` → subscription, else
 `CLAUDE_CODE_USE_BEDROCK=1` → bedrock, else the `claude` CLI's stored login. Force it with `--auth`.
