@@ -24,8 +24,8 @@ What it does, in order:
      against the budget); `--resume-run <id>` continues a run whose launcher has exited
   5. rebuild + re-measure on dev and holdout with the frozen referee (agent/grade.py)
      -> grade.json; the headline score is the holdout gap
-  6. optionally archive: --push (branch agent/<id> on the solver's archive repo) and --upload
-     (zipped run record to Google Drive); see agent/archive.py
+  6. optionally archive: --push (branch agent/<id> on the solver's archive repo) and --zip
+     (run record -> runs/<id>.zip, path printed); see agent/archive.py
 
 The agent's self-reported success is logged but never trusted; grade.json decides.
 The stop criterion is the wall-clock --timeout (the task instruction states it so the
@@ -497,14 +497,14 @@ def finish(a, run_dir, meta, solver_dir, base_commit, auth_mode, snapper, sessio
             meta['archive_push'] = {'error': str(e)}
             print('  [archive] push failed: %s' % e)
         (run_dir / 'meta.json').write_text(json.dumps(meta, indent=2))
-    if a.upload:
+    if a.zip:
         try:
-            dest = archive.upload(run_dir.name, a.drive_remote)
-            meta['archive_upload'] = dest
-            print('  uploaded run record to %s' % dest)
+            z = archive.zip_run(run_dir.name)
+            meta['archive_zip'] = str(z)
+            print('  run record zipped: %s' % z)
         except Exception as e:
-            meta['archive_upload'] = {'error': str(e)}
-            print('  [archive] upload failed: %s' % e)
+            meta['archive_zip'] = {'error': str(e)}
+            print('  [archive] zip failed: %s' % e)
         (run_dir / 'meta.json').write_text(json.dumps(meta, indent=2))
     print('  artifacts in %s' % run_dir)
 
@@ -564,17 +564,21 @@ def resume_main(a):
     solver = meta['solver']
     solver_dir = ROOT / 'solvers' / solver
     a.no_sandbox = not meta.get('sandbox', True)   # same confinement as the original launch
-    auth_mode, env_override, warnings = backend.resolve_auth(meta['auth_mode'])
-    for w in warnings:
-        print('  [auth] %s' % w, file=sys.stderr)
     used = meta.get('agent_seconds', meta.get('elapsed_seconds')) or 0
     budget = meta['timeout_seconds'] - used
     if budget < 120:
         sys.exit('run %s has only %ds of budget left; nothing to resume' % (run_id, budget))
     events = backend.stream_events((run_dir / 'transcript.jsonl').read_text())
+    last = (meta.get('agent_sessions') or [{}])[-1]
+    if not (last.get('api_error') or backend.api_error_text(events)):
+        sys.exit('run %s did not end on an API error (the agent stopped on its own or ran out of time); '
+                 'nothing to resume' % run_id)
     sid = backend.session_id(events)
     if not sid:
         sys.exit('no session id in %s/transcript.jsonl' % run_dir)
+    auth_mode, env_override, warnings = backend.resolve_auth(meta['auth_mode'])
+    for w in warnings:
+        print('  [auth] %s' % w, file=sys.stderr)
     meta['_resume_sid'] = sid
     _ensure_agent_repo(solver_dir, run_dir)
     base_commit = _git(['rev-list', '--max-parents=0', 'HEAD'], solver_dir)
@@ -623,7 +627,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--solver', choices=['sundance', 'cvc5', 'alt-ergo'])
     ap.add_argument('--resume-run', metavar='RUN_ID',
-                    help='continue an earlier run that ended on an API error, for the rest of its budget '
+                    help='continue an earlier run that was cut off by an API error, for the rest of its budget '
                          '(same model, effort, auth and sandbox; the other launch flags are ignored)')
     ap.add_argument('--model', default=None, help='claude model id/alias (default: CLI default)')
     ap.add_argument('--effort', default=None, choices=['low', 'medium', 'high', 'xhigh', 'max'],
@@ -645,9 +649,8 @@ def main():
     ap.add_argument('--push', action='store_true',
                     help='after grading, push the agent commits as branch agent/<run-id> of the solver\'s '
                          'archive repo (agent/archive.py; fast-forward only)')
-    ap.add_argument('--upload', action='store_true',
-                    help='after grading, zip the run record and copy it to Google Drive with rclone')
-    ap.add_argument('--drive-remote', default=None, help='rclone destination for --upload')
+    ap.add_argument('--zip', action='store_true',
+                    help='after grading, zip the run record to runs/<run-id>.zip and print its path')
     ap.add_argument('--keep-solver-history', action='store_true',
                     help='do not replace the solver clone\'s git history with a single import commit '
                          '(the agent can then read pre-run commits and the origin URL)')

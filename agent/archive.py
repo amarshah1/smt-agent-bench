@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Archive a finished (or resumed) run: push the agent's solver commits as a branch of the
-solver's archive repo, and zip the run record and upload it to Google Drive.
+"""Archive a run: push the agent's solver commits as a branch of the solver's archive repo, and
+zip the run record (uploading the zip is up to the operator).
 
   python3 -m agent.archive push    RUN_ID [--url URL]   # branch agent/<run-id> -> archive repo
-  python3 -m agent.archive zip     RUN_ID               # -> runs/<run-id>.zip
-  python3 -m agent.archive upload  RUN_ID [--remote R]  # zip + rclone copy to Google Drive
+  python3 -m agent.archive zip     RUN_ID               # -> prints the path of runs/<run-id>.zip
   python3 -m agent.archive restore-solver RUN_ID        # put the solver clone back at its base
 
-`agent.run --push --upload` does push + upload automatically after grading.
+Launching with `agent.run ... --push --zip` does both automatically at the end of that run, after
+grading; the commands above do them for any run afterwards, by run id.
 
 Branch push. run.py strips the solver's history: the agent commits on top of a one-commit
 repo ("import solver source", same tree as the upstream base commit). The pushed branch
@@ -26,7 +26,6 @@ snapshots, grade) plus the agent's per-run state from .agent-state/<run-id>/ (it
 results/ dirs and its Claude Code session files), plus the agent's solver repo as a git
 bundle. Left out: solver-git-upstream (the upstream solver's history, reproducible),
 the agent's /tmp (scratch: perf data, query copies; often GBs) and any stored credentials.
-Upload uses rclone (https://rclone.org) with a Google Drive remote; see agent/README.md.
 """
 import argparse
 import json
@@ -50,10 +49,6 @@ ARCHIVE_REPOS = {
     'cvc5': 'https://github.com/LeyiCui-Angel/cvc5-smtbench.git',
     'alt-ergo': 'https://github.com/LeyiCui-Angel/alt-ergo-smtbench.git',
 }
-# The shared Google Drive folder for run records, addressed by folder id through an rclone remote
-# named `gdrive` (any Drive remote of an account with access to the folder works).
-DRIVE_FOLDER_ID = '11ylnfOvIWU7MYVWhRugDNTlqbyO2zjRJ'
-DEFAULT_DRIVE_REMOTE = os.environ.get('ARCHIVE_DRIVE_REMOTE', 'gdrive,root_folder_id=%s:' % DRIVE_FOLDER_ID)
 IMPORT_MESSAGE = 'import solver source'
 
 
@@ -268,31 +263,11 @@ def zip_run(run_id, out=None):
         shutil.rmtree(str(tmp), ignore_errors=True)
 
 
-def upload(run_id, remote=None):
-    """Zip the run record and copy it to Google Drive with rclone. Returns the remote path."""
-    remote = remote or DEFAULT_DRIVE_REMOTE
-    rclone = shutil.which('rclone') or str(Path.home() / '.local' / 'bin' / 'rclone')
-    if not Path(rclone).exists():
-        raise ArchiveError('rclone not found; install it and configure a Google Drive remote '
-                           '(see agent/README.md, "Archiving a run")')
-    name = remote.split(':', 1)[0].split(',', 1)[0]   # 'gdrive,root_folder_id=...:path' -> 'gdrive'
-    remotes = subprocess.run([rclone, 'listremotes'], stdout=subprocess.PIPE, universal_newlines=True).stdout
-    if (name + ':') not in remotes.split():
-        raise ArchiveError('rclone has no remote named %r; run `rclone config` (see agent/README.md)' % name)
-    z = zip_run(run_id)
-    r = subprocess.run([rclone, 'copy', str(z), remote], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                       universal_newlines=True)
-    if r.returncode != 0:
-        raise ArchiveError('rclone copy failed: %s' % r.stdout.strip()[-500:])
-    return '%s%s%s' % (remote, '' if remote.endswith((':', '/')) else '/', z.name)
-
-
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('action', choices=['push', 'zip', 'upload', 'restore-solver'])
+    ap.add_argument('action', choices=['push', 'zip', 'restore-solver'])
     ap.add_argument('run_id')
     ap.add_argument('--url', help='archive repo URL (default: ARCHIVE_REPOS[solver])')
-    ap.add_argument('--remote', help='rclone destination (default: %s)' % DEFAULT_DRIVE_REMOTE)
     ap.add_argument('--dry-run', action='store_true', help='push: build the branch but do not push')
     ap.add_argument('--force', action='store_true', help='restore-solver: discard uncommitted agent changes')
     a = ap.parse_args()
@@ -302,8 +277,6 @@ def main():
             print(json.dumps(push_branch(run_id, a.url, a.dry_run), indent=2))
         elif a.action == 'zip':
             print(zip_run(run_id))
-        elif a.action == 'upload':
-            print(upload(run_id, a.remote))
         else:
             print(restore_solver(run_id, a.force))
     except ArchiveError as e:

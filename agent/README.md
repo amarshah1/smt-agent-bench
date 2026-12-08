@@ -14,7 +14,7 @@ how to solve a task — it provides the backend, the sandbox, the logging, and t
 | `metrics.py` | stream-json → cost/token/tool rollup; writes `summary.json` + `COST.md`. |
 | `grade.py` | **Authoritative** grader (runs unsandboxed): rebuild the solver, run the referee, score vs Z3, apply the soundness gate. The single source of truth for "is it better". |
 | `run.py` | Orchestrates one task: provenance → sandbox → launch (resuming after API errors) → artifacts → grade → archive. |
-| `archive.py` | Pushes a run's agent commits as a branch of the solver's archive repo; zips the run record and uploads it to Google Drive (rclone). |
+| `archive.py` | Pushes a run's agent commits as a branch of the solver's archive repo; zips the run record. |
 
 ## Usage
 
@@ -25,11 +25,11 @@ python3 scripts/bench.py run z3 --split dev
 # run a task (model/auth/network/budget are flags; the stop criterion is --timeout, default 12 h)
 python3 -m agent.run --solver sundance --model claude-opus-4-8
 
-# same, and archive it when done: push branch agent/<run-id> + upload the zipped run record
-python3 -m agent.run --solver cvc5 --model us.anthropic.claude-opus-5-5 --effort high --push --upload
+# same, and archive it when it is done (after grading): push branch agent/<run-id>, zip the run record
+python3 -m agent.run --solver cvc5 --model us.anthropic.claude-opus-5-5 --effort high --push --zip
 
-# continue a run that ended on an API error, for the rest of its budget (same model/effort/auth/sandbox)
-python3 -m agent.run --resume-run <run-id> [--push] [--upload]
+# continue a run that was cut off by an API error, for the rest of its budget (same model/effort/auth/sandbox)
+python3 -m agent.run --resume-run <run-id> [--push] [--zip]
 
 # grade a solver's current state by hand (same grade run.py does after a task)
 python3 -m agent.grade sundance          # dev + holdout; --no-holdout for a quick dev-only check
@@ -41,10 +41,11 @@ When an agent session ends on an API error (a Bedrock/API 5xx or overload that o
 retries, or the CLI exiting without a result), `run.py` waits (`--resume-wait`, default 120 s, doubling,
 at most 15 min) and runs `claude --resume <session>` with a short notice: when it was interrupted, how much
 budget is left, and the new deadline. Only agent time counts against `--timeout`; outages and waits do
-not. Up to `--max-resumes` (default 5) per launch. If the launcher itself is gone (e.g. all retries
+not. Up to `--max-resumes` (default 5) per launch. A session that ends normally (the agent decides it is
+done) or on the budget is never resumed. If the launcher itself is gone (e.g. all retries
 failed, or the machine rebooted), `--resume-run <run-id>` continues the run later: it switches the solver
 clone back to the agent's repo if `archive restore-solver` swapped it out, restores the agent's
-`results/` entries, keeps the previous grade as `grade.pre-resume-N.json`, and grades again at the end.
+`results/` entries (it refuses runs that did not end on an API error), keeps the previous grade as `grade.pre-resume-N.json`, and grades again at the end.
 Per-session details are in `sessions.json` and `meta.json` (`agent_sessions`, `agent_seconds`,
 `resumes`). An expired credential cannot be fixed by resuming: export a fresh key and use `--resume-run`.
 
@@ -55,20 +56,13 @@ Per-session details are in `sessions.json` and `meta.json` (`agent_sessions`, `a
   `ARCHIVE_URL_<SOLVER>`). The commits are replayed onto the real upstream base commit, so the branch
   reads as normal commits on top of the archive's `main`. After a resume, pushing again appends the new
   commits to the same branch (fast-forward; nothing is force-pushed). `--dry-run` builds without pushing.
-- **Run record:** `python3 -m agent.archive upload <run-id>` (or `run.py --upload`) writes
-  `runs/<run-id>.zip` and copies it with rclone into the shared Drive folder `DRIVE_FOLDER_ID` in
-  `archive.py` (through an rclone remote named `gdrive`; override with `--remote`/`--drive-remote` or
-  `ARCHIVE_DRIVE_REMOTE`). The zip holds `runs/<run-id>/`, the agent's
-  state (`agent-state/`: its `results/` dirs and Claude Code session files) and its solver repo as
-  `solver-agent.bundle` (`git clone solver-agent.bundle` restores it). It leaves out the upstream solver
-  history, the agent's `/tmp` scratch (can be GBs) and stored credentials. `archive zip <run-id>` only
-  writes the zip.
-- **One-time rclone setup** (rclone is in `~/.local/bin`): run `rclone config` → `n` (new remote) → name
-  `gdrive` → storage `drive` → leave client id/secret empty → scope `1` (full access) → no advanced config
-  → on a headless machine answer `n` to "use web browser", run the printed `rclone authorize "drive" ...`
-  command on a computer with a browser, and paste the token back → not a shared drive → confirm.
-  Check with `rclone lsd gdrive,root_folder_id=11ylnfOvIWU7MYVWhRugDNTlqbyO2zjRJ:` (the account needs
-  edit access to the shared folder).
+- **Run record:** `python3 -m agent.archive zip <run-id>` (or `run.py --zip`) writes `runs/<run-id>.zip`
+  and prints its path; uploading it (to the shared Drive folder) is up to the operator. The zip holds
+  `runs/<run-id>/`, the agent's state (`agent-state/`: its `results/` dirs and Claude Code session files)
+  and its solver repo as `solver-agent.bundle` (`git clone solver-agent.bundle` restores it). It leaves
+  out the upstream solver history, the agent's `/tmp` scratch (can be GBs) and stored credentials.
+- `--push` and `--zip` are launch flags: they act at the end of that run, after grading. For an earlier
+  run, use the `archive` commands with its run id (the directory name under `runs/`).
 - **Between experiments:** `python3 -m agent.archive restore-solver <run-id>` puts the solver clone back at
   the base commit with its real history (the agent repo moves to `runs/<run-id>/solver-git-agent`); then
   rebuild (`scripts/fetch_solvers.sh <solver>`) so `bin/<solver>` is the unmodified solver again.

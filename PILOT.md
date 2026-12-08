@@ -95,8 +95,8 @@ python3 -m agent.grade cvc5
 ## 7. Launch the pilot
 
 ```sh
-python3 -m agent.run --solver sundance --model claude-opus-4-8 --push --upload   # --timeout defaults to 43200 (12 h)
-python3 -m agent.run --solver cvc5    --model claude-opus-4-8 --push --upload
+python3 -m agent.run --solver sundance --model claude-opus-4-8 --push --zip   # --timeout defaults to 43200 (12 h)
+python3 -m agent.run --solver cvc5    --model claude-opus-4-8 --push --zip
 ```
 
 Each run writes `runs/<ts>-<model>-<solver>-<tag>/` with the transcript, cost, diff, the agent's
@@ -128,9 +128,10 @@ replayed onto the base commit so they read as ordinary commits on `main`; pushin
 appends to the same branch (fast-forward only).
 
 The run record (`runs/<run-id>/` plus the agent's state and its solver repo as a git bundle, without the
-upstream solver history or `/tmp` scratch) is zipped and uploaded to the shared Google Drive folder by
-`--upload` (or `python3 -m agent.archive upload <run-id>`); this needs a one-time `rclone config`
-(agent/README.md, "Archiving a run"). Run records are not committed to this repo.
+upstream solver history or `/tmp` scratch) is zipped to `runs/<run-id>.zip` by `--zip` (or
+`python3 -m agent.archive zip <run-id>`, which prints the path); upload that zip to the shared Google
+Drive folder. Run records are not committed to this repo. `--push`/`--zip` act at the end of the run
+they are launched with; for an earlier run use the `archive` commands with its run id.
 
 The archive remotes are deliberately **not** added to the clones' git config (pushes go by URL from
 outside the sandbox): the clones are agent-visible, and their `.git/config` should keep only the
