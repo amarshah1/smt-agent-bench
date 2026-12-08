@@ -13,7 +13,8 @@ how to solve a task — it provides the backend, the sandbox, the logging, and t
 | `sandbox.py` | `FsPolicy` + an OS filesystem confinement wrapper (macOS Seatbelt / Linux bubblewrap) and the network tool-policy. |
 | `metrics.py` | stream-json → cost/token/tool rollup; writes `summary.json` + `COST.md`. |
 | `grade.py` | **Authoritative** grader (runs unsandboxed): rebuild the solver, run the referee, score vs Z3, apply the soundness gate. The single source of truth for "is it better". |
-| `run.py` | Orchestrates one task: provenance → sandbox → launch → artifacts → grade. |
+| `run.py` | Orchestrates one task: provenance → sandbox → launch (resuming after API errors) → artifacts → grade → archive. |
+| `archive.py` | Pushes a run's agent commits as a branch of the solver's archive repo; zips the run record and uploads it to Google Drive (rclone). |
 
 ## Usage
 
@@ -24,9 +25,53 @@ python3 scripts/bench.py run z3 --split dev
 # run a task (model/auth/network/budget are flags; the stop criterion is --timeout, default 12 h)
 python3 -m agent.run --solver sundance --model claude-opus-4-8
 
+# same, and archive it when done: push branch agent/<run-id> + upload the zipped run record
+python3 -m agent.run --solver cvc5 --model us.anthropic.claude-opus-5-5 --effort high --push --upload
+
+# continue a run that ended on an API error, for the rest of its budget (same model/effort/auth/sandbox)
+python3 -m agent.run --resume-run <run-id> [--push] [--upload]
+
 # grade a solver's current state by hand (same grade run.py does after a task)
 python3 -m agent.grade sundance          # dev + holdout; --no-holdout for a quick dev-only check
 ```
+
+### Resuming after API errors
+
+When an agent session ends on an API error (a Bedrock/API 5xx or overload that outlasted the CLI's own
+retries, or the CLI exiting without a result), `run.py` waits (`--resume-wait`, default 120 s, doubling,
+at most 15 min) and runs `claude --resume <session>` with a short notice: when it was interrupted, how much
+budget is left, and the new deadline. Only agent time counts against `--timeout`; outages and waits do
+not. Up to `--max-resumes` (default 5) per launch. If the launcher itself is gone (e.g. all retries
+failed, or the machine rebooted), `--resume-run <run-id>` continues the run later: it switches the solver
+clone back to the agent's repo if `archive restore-solver` swapped it out, restores the agent's
+`results/` entries, keeps the previous grade as `grade.pre-resume-N.json`, and grades again at the end.
+Per-session details are in `sessions.json` and `meta.json` (`agent_sessions`, `agent_seconds`,
+`resumes`). An expired credential cannot be fixed by resuming: export a fresh key and use `--resume-run`.
+
+### Archiving a run
+
+- **Branch:** `python3 -m agent.archive push <run-id>` (or `run.py --push`) pushes the agent's commits as
+  `agent/<run-id>` to the solver's archive repo (`ARCHIVE_REPOS` in `archive.py`; override with
+  `ARCHIVE_URL_<SOLVER>`). The commits are replayed onto the real upstream base commit, so the branch
+  reads as normal commits on top of the archive's `main`. After a resume, pushing again appends the new
+  commits to the same branch (fast-forward; nothing is force-pushed). `--dry-run` builds without pushing.
+- **Run record:** `python3 -m agent.archive upload <run-id>` (or `run.py --upload`) writes
+  `runs/<run-id>.zip` and copies it with rclone into the shared Drive folder `DRIVE_FOLDER_ID` in
+  `archive.py` (through an rclone remote named `gdrive`; override with `--remote`/`--drive-remote` or
+  `ARCHIVE_DRIVE_REMOTE`). The zip holds `runs/<run-id>/`, the agent's
+  state (`agent-state/`: its `results/` dirs and Claude Code session files) and its solver repo as
+  `solver-agent.bundle` (`git clone solver-agent.bundle` restores it). It leaves out the upstream solver
+  history, the agent's `/tmp` scratch (can be GBs) and stored credentials. `archive zip <run-id>` only
+  writes the zip.
+- **One-time rclone setup** (rclone is in `~/.local/bin`): run `rclone config` → `n` (new remote) → name
+  `gdrive` → storage `drive` → leave client id/secret empty → scope `1` (full access) → no advanced config
+  → on a headless machine answer `n` to "use web browser", run the printed `rclone authorize "drive" ...`
+  command on a computer with a browser, and paste the token back → not a shared drive → confirm.
+  Check with `rclone lsd gdrive,root_folder_id=11ylnfOvIWU7MYVWhRugDNTlqbyO2zjRJ:` (the account needs
+  edit access to the shared folder).
+- **Between experiments:** `python3 -m agent.archive restore-solver <run-id>` puts the solver clone back at
+  the base commit with its real history (the agent repo moves to `runs/<run-id>/solver-git-agent`); then
+  rebuild (`scripts/fetch_solvers.sh <solver>`) so `bin/<solver>` is the unmodified solver again.
 
 Auth is auto-detected: `ANTHROPIC_API_KEY` → api-key, else `CLAUDE_CODE_OAUTH_TOKEN` → subscription, else
 `CLAUDE_CODE_USE_BEDROCK=1` → bedrock, else the `claude` CLI's stored login. Force it with `--auth`.
@@ -71,6 +116,14 @@ not part of the agent's workflow** — the agent self-checks with `bench.py` on 
 referee's post-run judge. It runs the dev split and the holdout split; the score is the holdout gap.
 
 ## What the agent can see
+
+Nothing from earlier runs or from the operator: each run has its own state dir `.agent-state/<run-id>/`
+(outside `runs/`) holding its Claude Code config dir (`CLAUDE_CONFIG_DIR`: sessions, memory; the
+operator's `~/.claude`, with every earlier session's transcript, is not visible), its `/tmp` (on Linux a
+bind mount; macOS sets `TMPDIR` there, since Seatbelt cannot remap `/tmp`), and, between sessions, its
+`results/` entries. In `results/` the agent sees only the unmodified solver's dev baseline and its own
+entries; every other entry (Z3's results, earlier agents' self-checks and scripts) is masked, and after
+the run its own entries move into its state dir.
 
 The agent works only on the dev split. `run.py` builds `.bench-view/`, which holds hard links to the 259 dev
 queries and the canaries, and points the agent at it with `BENCH_ROOT`. The sandbox denies `benchmarks/`

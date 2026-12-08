@@ -16,11 +16,18 @@ def collect(events):
     for obj in events:
         t = obj.get('type')
         if t == 'result':
+            # one result per agent session; a resumed run has several, so sum them
             u = obj.get('usage') or {}
+            prev = result or {}
+
+            def add(k, prev=prev, obj=obj):
+                a, b = prev.get(k), obj.get(k)
+                return (a or 0) + (b or 0) if (a is not None or b is not None) else None
             result = {'subtype': obj.get('subtype'), 'is_error': obj.get('is_error'),
-                      'num_turns': obj.get('num_turns'), 'duration_ms': obj.get('duration_ms'),
-                      'duration_api_ms': obj.get('duration_api_ms'),
-                      'total_cost_usd': obj.get('total_cost_usd'), 'usage': u}
+                      'num_turns': add('num_turns'), 'duration_ms': add('duration_ms'),
+                      'duration_api_ms': add('duration_api_ms'),
+                      'total_cost_usd': add('total_cost_usd'), 'usage': u,
+                      'sessions': prev.get('sessions', 0) + 1}
         if t != 'assistant':
             continue
         msg = obj.get('message') or {}

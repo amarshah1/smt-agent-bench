@@ -95,31 +95,44 @@ python3 -m agent.grade cvc5
 ## 7. Launch the pilot
 
 ```sh
-python3 -m agent.run --solver sundance --model claude-opus-4-8   # --timeout defaults to 43200 (12 h)
-python3 -m agent.run --solver cvc5    --model claude-opus-4-8
+python3 -m agent.run --solver sundance --model claude-opus-4-8 --push --upload   # --timeout defaults to 43200 (12 h)
+python3 -m agent.run --solver cvc5    --model claude-opus-4-8 --push --upload
 ```
 
 Each run writes `runs/<ts>-<model>-<solver>-<tag>/` with the transcript, cost, diff, the agent's
 commits (`commits.txt`), hourly working-tree snapshots (`snapshots/`; the agent is not told about
 these), and the authoritative `grade.json` (the agent's self-report never counts). The score is the
-holdout gap; wrong answers on either split invalidate the grade.
+holdout gap; wrong answers on either split invalidate the grade. The agent's own state (its Claude Code
+session, `/tmp`, and its `results/` dirs) is kept in `.agent-state/<run-id>/`; no later run can see it.
 
-Each run gets its own branch `agent/<run-id>` in the solver clone, created from the clone's current
-HEAD. **Between experiments, reset the clone to the base** (`git -C solvers/<solver> checkout main`)
-so the next run starts from the unmodified solver, not on top of the previous agent's work.
+If a session ends on an API error (e.g. a Bedrock 503), `run.py` resumes it automatically; if the
+launcher has already exited, `python3 -m agent.run --resume-run <run-id> --push` continues the run for
+the rest of its budget and grades it again (see agent/README.md, "Resuming after API errors").
 
-## 8. Archiving run branches off-machine
+`run.py` replaces the solver clone's history with a one-commit repo and the agent commits on branch
+`agent/<run-id>` there. **Between experiments, put the clone back at its base and rebuild it**, so the
+next run starts from the unmodified solver and `bin/<solver>` is not the previous agent's build:
+
+```sh
+python3 -m agent.archive restore-solver <run-id>     # real history back, clone at the base commit
+JOBS=32 scripts/fetch_solvers.sh <solver>            # rebuild the unmodified solver
+```
+
+## 8. Archiving runs
 
 Private archive repos exist under `github.com/LeyiCui-Angel` — `sundance-smtbench`, `cvc5-smtbench`,
 `alt-ergo-smtbench`, and `z3-smtbench` (a single-commit snapshot of the z3-5.3.3 reference source;
-agents never modify Z3). They hold the solver base states; push a run's branch there after a run worth
-keeping:
+agents never modify Z3). They hold the solver base states. `--push` (or
+`python3 -m agent.archive push <run-id>`) pushes a run's commits there as branch `agent/<run-id>`,
+replayed onto the base commit so they read as ordinary commits on `main`; pushing again after a resume
+appends to the same branch (fast-forward only).
 
-```sh
-git -C solvers/sundance push https://github.com/LeyiCui-Angel/sundance-smtbench.git agent/<run-id>
-```
+The run record (`runs/<run-id>/` plus the agent's state and its solver repo as a git bundle, without the
+upstream solver history or `/tmp` scratch) is zipped and uploaded to the shared Google Drive folder by
+`--upload` (or `python3 -m agent.archive upload <run-id>`); this needs a one-time `rclone config`
+(agent/README.md, "Archiving a run"). Run records are not committed to this repo.
 
-The archive remotes are deliberately **not** added to the clones' git config (push by URL, as above):
-the clones are agent-visible, and their `.git/config` should keep only the upstream `origin`. The
-repos are private because agent-generated code is unreviewed and Alt-Ergo `next` is under a
-non-commercial license.
+The archive remotes are deliberately **not** added to the clones' git config (pushes go by URL from
+outside the sandbox): the clones are agent-visible, and their `.git/config` should keep only the
+upstream `origin`. The repos are private because agent-generated code is unreviewed and Alt-Ergo
+`next` is under a non-commercial license.

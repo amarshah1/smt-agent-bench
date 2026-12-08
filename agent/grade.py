@@ -140,6 +140,7 @@ def grade(solver, config, *, timeout=60, out_dir, jobs=None, do_build=True, do_t
     """Full grade: build (L1), tests (L2), soundness (L3), dev gap (L4), holdout gap (L5).
     Returns a verdict dict suitable for grade.json."""
     v = {'solver': solver, 'config': config, 'timeout': timeout}
+    os.makedirs(out_dir, exist_ok=True)
     if do_build:
         v['L1_build'] = rebuild(solver, os.path.join(out_dir, 'build.log'), jobs)
         if not v['L1_build']['ok']:

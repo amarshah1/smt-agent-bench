@@ -69,14 +69,46 @@ def backend_provenance(auth_mode):
 
 
 # ------------------------------------------------------------------ claude state paths
-def claude_state_paths():
-    """FS-sandbox exceptions the `claude` CLI itself needs: its config (rw), the
-    login Keychain on macOS (ro), ambient plugins/skills re-denied so the agent
-    cannot load them."""
+def claude_state_paths(config_dir):
+    """FS-sandbox exceptions the `claude` CLI itself needs. The agent runs with its own
+    CLAUDE_CONFIG_DIR (a per-run directory), never the operator's ~/.claude: that holds
+    every earlier session's transcript (other agents' and the operator's), memory,
+    plugins and skills. The login Keychain stays readable on macOS (subscription auth)."""
     home = Path.home()
-    return {'allow_rw': [home / '.claude', home / '.claude.json'],
+    return {'allow_rw': [Path(config_dir)],
             'allow_ro': [home / 'Library' / 'Keychains'],
-            'deny': [home / '.claude' / 'plugins', home / '.claude' / 'skills']}
+            'deny': []}
+
+
+def seed_config_dir(config_dir, auth_mode):
+    """Create the per-run CLAUDE_CONFIG_DIR. Bedrock and API-key auth come from the
+    environment; for subscription auth on Linux the CLI's stored OAuth credentials
+    are copied in (never archived: agent/archive.py skips .credentials.json)."""
+    import shutil
+    config_dir = Path(config_dir)
+    config_dir.mkdir(parents=True, exist_ok=True)
+    cred = Path.home() / '.claude' / '.credentials.json'
+    if auth_mode == 'subscription' and cred.exists() and not (config_dir / cred.name).exists():
+        shutil.copy2(str(cred), str(config_dir / cred.name))
+        os.chmod(str(config_dir / cred.name), 0o600)
+
+
+def project_slug(cwd):
+    """Directory name the CLI uses for a project's sessions under <config>/projects/."""
+    import re
+    return re.sub(r'[^A-Za-z0-9]', '-', str(Path(cwd).resolve()))
+
+
+def api_error_text(events):
+    """If the CLI's last result reports an API failure (a 5xx/overloaded/auth error after its own
+    retries), return that text; None when the agent ended normally."""
+    for obj in reversed(events):
+        if obj.get('type') == 'result':
+            text = obj.get('result') if isinstance(obj.get('result'), str) else ''
+            if obj.get('is_error') or text.startswith('API Error'):
+                return text or obj.get('subtype') or 'error'
+            return None
+    return None
 
 
 def toolchain_ro_paths():
@@ -161,7 +193,7 @@ class AgentRun:
         self.session_id = session_id(events)
 
 
-def run_agent(argv, prompt, *, cwd, env_override=None, timeout, transcript_path):
+def run_agent(argv, prompt, *, cwd, env_override=None, timeout, transcript_path, append=False):
     """Spawn ARGV, pipe PROMPT on stdin, stream stdout (the stream-json events)
     live to TRANSCRIPT_PATH, and enforce a wall-clock TIMEOUT by killing the
     whole process group. Returns an AgentRun. Stdout is captured in full; the
@@ -192,7 +224,7 @@ def run_agent(argv, prompt, *, cwd, env_override=None, timeout, transcript_path)
             p.stdin.close()
         except (BrokenPipeError, OSError):
             pass
-        with open(transcript_path, 'w') as tf:
+        with open(transcript_path, 'a' if append else 'w') as tf:
             for line in p.stdout:
                 chunks.append(line)
                 tf.write(line)

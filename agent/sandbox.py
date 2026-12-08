@@ -41,23 +41,28 @@ class FsPolicy:
     paths are re-opened *execute-only* (stat + exec, no content reads) inside
     denied subtrees — e.g. the frozen bin/z3 binary, whose real file lives in
     the hidden solvers/z3 tree: the agent can run it as the checkers' oracle
-    but cannot read or disassemble it. System paths stay open."""
+    but cannot read or disassemble it. `binds` are (host_src, dest) pairs mounted
+    read-write last (Linux only), e.g. a per-run directory as the agent's /tmp, so
+    one run's scratch files are never visible to the next. System paths stay open."""
     allow_rw: tuple = ()
     allow_ro: tuple = ()
     deny: tuple = ()
     expose_exec: tuple = ()
+    binds: tuple = ()
 
-    def merged(self, *, allow_rw=(), allow_ro=(), deny=(), expose_exec=()):
+    def merged(self, *, allow_rw=(), allow_ro=(), deny=(), expose_exec=(), binds=()):
         return FsPolicy(allow_rw=(*self.allow_rw, *allow_rw),
                         allow_ro=(*self.allow_ro, *allow_ro),
                         deny=(*self.deny, *deny),
-                        expose_exec=(*self.expose_exec, *expose_exec))
+                        expose_exec=(*self.expose_exec, *expose_exec),
+                        binds=(*self.binds, *binds))
 
     def provenance(self):
         def actual(roots):
             return sorted({str(Path(r).resolve()) for r in roots if Path(r).exists()})
         return {'allow_rw': actual(self.allow_rw), 'allow_ro': actual(self.allow_ro),
                 'deny': actual(self.deny), 'expose_exec': actual(self.expose_exec),
+                'binds': [[str(Path(s).resolve()), d] for s, d in self.binds],
                 'default': 'home denied; system paths open'}
 
 
@@ -140,7 +145,7 @@ def _bwrap_check(launcher):
     _bwrap_ok = True
 
 
-def _bwrap_args(launcher, home, allow_ro, allow_rw, deny, expose_exec=()):
+def _bwrap_args(launcher, home, allow_ro, allow_rw, deny, expose_exec=(), binds=()):
     home_p = Path(home)
     args = [launcher, '--die-with-parent', '--dev-bind', '/', '/',
             '--perms', '0111', '--tmpfs', home]
@@ -172,6 +177,9 @@ def _bwrap_args(launcher, home, allow_ro, allow_rw, deny, expose_exec=()):
             args += ['--ro-bind', c, e]
         else:
             args += ['--ro-bind', e, e]
+    # remaps last, so they win over everything above (e.g. a per-run dir as /tmp)
+    for src, dest in binds:
+        args += ['--bind', src, dest]
     return args
 
 
@@ -183,6 +191,11 @@ def fs_confine_wrap(argv, policy, *, protect=None):
     allow_rw = _resolve_existing(policy.allow_rw)
     deny = _resolve_existing(policy.deny)
     expose_exec = _resolve_existing(policy.expose_exec)
+    binds = []
+    for src, dest in policy.binds:
+        if not Path(src).is_dir():
+            raise SandboxUnavailable('bind source %s does not exist' % src)
+        binds.append((str(Path(src).resolve()), str(dest)))
     for r in allow_ro + allow_rw:
         if Path(r) == Path(home):
             raise SandboxUnavailable('allow root is the whole home: confinement would be vacuous')
@@ -198,13 +211,15 @@ def fs_confine_wrap(argv, policy, *, protect=None):
         launcher = shutil.which('sandbox-exec')
         if not launcher:
             raise SandboxUnavailable('sandbox-exec not found on this macOS host')
+        if binds:
+            raise SandboxUnavailable('path remaps (binds) are not supported by Seatbelt')
         return [launcher, '-p', _seatbelt_profile(home, allow_ro, allow_rw, deny, expose_exec), *argv]
     if sys.platform.startswith('linux'):
         launcher = shutil.which('bwrap')
         if not launcher:
             raise SandboxUnavailable('bwrap not found; install bubblewrap for FS confinement')
         _bwrap_check(launcher)
-        return [*_bwrap_args(launcher, home, allow_ro, allow_rw, deny, expose_exec), *argv]
+        return [*_bwrap_args(launcher, home, allow_ro, allow_rw, deny, expose_exec, binds), *argv]
     raise SandboxUnavailable('filesystem confinement not implemented on %r' % sys.platform)
 
 

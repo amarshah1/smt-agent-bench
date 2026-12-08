@@ -11,16 +11,21 @@ What it does, in order:
   2. make a run dir runs/<ts>-<model>-<solver>-<tag>/ and capture provenance
      (solver base commit, task-file hashes, platform, CLI version); check out a
      fresh per-run branch agent/<run-id> in the solver clone for the agent's commits
-  3. build the FS sandbox (write only to solvers/<solver> + results + build caches;
-     everything else read-only; benchmarks/, .referee/, runs/ and the other solver
-     trees unreadable) and the network policy. The agent sees only the dev split,
+  3. build the FS sandbox (write only to solvers/<solver> + results + this run's state dir
+     .agent-state/<id>/ + build caches; everything else read-only; benchmarks/, .referee/,
+     runs/, the other solver trees, other runs' state and results/ entries, and the operator's
+     ~/.claude unreadable; a private /tmp and CLAUDE_CONFIG_DIR) and the network policy. The agent sees only the dev split,
      through a view of the benchmarks (.bench-view/, BENCH_ROOT). Then launch the
      agent with the task instruction as its prompt. While it runs, snapshot the
      solver's working-tree diff hourly into runs/<id>/snapshots/ (the agent is not
      told and cannot see them)
   4. save transcript.jsonl, summary.json, COST.md, result.md, patch.diff, commits.txt
+     If a session ends on an API error, wait and `claude --resume` it (only agent time counts
+     against the budget); `--resume-run <id>` continues a run whose launcher has exited
   5. rebuild + re-measure on dev and holdout with the frozen referee (agent/grade.py)
      -> grade.json; the headline score is the holdout gap
+  6. optionally archive: --push (branch agent/<id> on the solver's archive repo) and --upload
+     (zipped run record to Google Drive); see agent/archive.py
 
 The agent's self-reported success is logged but never trusted; grade.json decides.
 The stop criterion is the wall-clock --timeout (the task instruction states it so the
@@ -42,6 +47,7 @@ from agent import backend, metrics, sandbox, grade as grading
 ROOT = Path(__file__).resolve().parent.parent
 TASKS = ROOT / 'tasks'
 RUNS = ROOT / 'runs'
+STATE = ROOT / '.agent-state'   # per-run agent state (Claude config, /tmp, stashed results/)
 BENCH = ROOT / 'benchmarks'
 VIEW = ROOT / '.bench-view'      # what the agent sees as BENCH_ROOT: only the dev split + canaries
 
@@ -232,9 +238,15 @@ class _Snapshotter(threading.Thread):
         super().__init__(daemon=True)
         self.solver_dir, self.base, self.out = solver_dir, base_commit, Path(out_dir)
         self.interval, self._stop, self.entries = interval, threading.Event(), []
+        idx = self.out / 'snapshots.json'
+        if idx.exists():   # a resumed run continues the numbering
+            try:
+                self.entries = json.loads(idx.read_text())
+            except ValueError:
+                pass
 
     def run(self):
-        n = 0
+        n = len(self.entries)
         while not self._stop.wait(self.interval):
             n += 1
             label = 'h%02d' % n
@@ -249,13 +261,61 @@ class _Snapshotter(threading.Thread):
         self._stop.set()
 
 
-def build_policy(solver):
-    """FS allowlist: write only solvers/<solver> + results + build caches; the rest
-    of the repo (scripts, edrat-check, benchmarks, bin/z3, tools) is read-only;
-    home is denied. This is how the referee-integrity rule is enforced."""
-    st = backend.claude_state_paths()
+def state_dir(run_id):
+    """Per-run agent state, outside runs/ (which the agent cannot see): its Claude Code config
+    dir (sessions, so a run can be resumed), its /tmp, and, between sessions, its results/ dirs."""
+    return STATE / run_id
+
+
+def results_entries():
+    d = ROOT / 'results'
+    d.mkdir(exist_ok=True)
+    return {p.name for p in d.iterdir()}
+
+
+def stash_results(run_id, names):
+    """Move this run's entries of results/ into its state dir, so the next run cannot see them."""
+    import shutil
+    dest = state_dir(run_id) / 'results'
+    dest.mkdir(parents=True, exist_ok=True)
+    moved = []
+    for n in sorted(names):
+        src = ROOT / 'results' / n
+        if src.exists() or src.is_symlink():
+            if (dest / n).exists():
+                shutil.rmtree(str(dest / n), ignore_errors=True) if (dest / n).is_dir() else (dest / n).unlink()
+            shutil.move(str(src), str(dest / n))
+            moved.append(n)
+    return moved
+
+
+def restore_results(run_id):
+    """Move a run's stashed results/ entries back (to resume it). Refuses on a name clash."""
+    import shutil
+    src = state_dir(run_id) / 'results'
+    if not src.exists():
+        return []
+    names = sorted(p.name for p in src.iterdir())
+    clash = [n for n in names if (ROOT / 'results' / n).exists()]
+    if clash:
+        sys.exit('cannot restore results/ of %s: already present: %s' % (run_id, ', '.join(clash)))
+    for n in names:
+        shutil.move(str(src / n), str(ROOT / 'results' / n))
+    return names
+
+
+def build_policy(solver, run_id, config, own_results=()):
+    """FS allowlist: write only solvers/<solver> + results + this run's state dir + build caches;
+    the rest of the repo (scripts, edrat-check, benchmarks, bin/z3, tools) is read-only; home
+    is denied. This is how the referee-integrity rule is enforced. Nothing from earlier runs is
+    visible: their results/ entries, their state dirs (Claude sessions, /tmp), runs/ and the
+    operator's ~/.claude are all hidden, and the agent's /tmp is its own (Linux)."""
+    sd = state_dir(run_id)
+    for sub in ('claude', 'tmp'):
+        (sd / sub).mkdir(parents=True, exist_ok=True)
+    st = backend.claude_state_paths(sd / 'claude')
     home = Path.home()
-    allow_rw = [ROOT / 'solvers' / solver, ROOT / 'results', home / '.cargo'] + st['allow_rw']
+    allow_rw = [ROOT / 'solvers' / solver, ROOT / 'results', sd, home / '.cargo'] + st['allow_rw']
     # ~/.config/git stays readable (global excludes); the global *config* is bypassed
     # via GIT_CONFIG_GLOBAL so an unreadable ~/.gitconfig cannot break the agent's git
     allow_ro = [ROOT, home / '.config' / 'git'] + st['allow_ro'] + backend.toolchain_ro_paths()
@@ -275,9 +335,14 @@ def build_policy(solver):
     # referee's aggregation (its Z3 comparison may not match how runs are finally
     # scored); rather than telling the agent not to run them, make them invisible
     hidden += [ROOT / 'scripts' / p for p in ('fetch_solvers.sh', 'fetch_benchmarks.sh', 'score.py')]
-    # the Z3 reference results are the referee's; the agent is not benchmarked against a
-    # named target, so it does not get to browse them
-    hidden += sorted((ROOT / 'results').glob('z3-*'))
+    # results/: only the unmodified solver's dev baseline (named in the prompt) and this run's
+    # own entries are visible. Everything else is hidden: the Z3 reference results (the agent
+    # is not benchmarked against a named target) and anything an earlier run or the operator
+    # left there (earlier agents' self-checks and scripts).
+    keep = {'%s-dev-t60' % config} | set(own_results)
+    hidden += sorted(p for p in (ROOT / 'results').iterdir() if p.name not in keep)
+    # other runs' state dirs (their Claude sessions and /tmp)
+    hidden += sorted(p for p in STATE.iterdir() if p.name != run_id)
     # every other solver tree stays hidden too: Z3's source (when Z3 was built from
     # source, its tree sits in solvers/z3) and the non-target agent solvers. Only the
     # frozen bin/z3 reference binary is re-exposed, and only *execute-only* — the edrat
@@ -288,21 +353,288 @@ def build_policy(solver):
     hidden += others
     z3 = (ROOT / 'bin' / 'z3').resolve()
     expose = [z3] if any(o == z3 or o in z3.parents for o in others) else []
+    # a private /tmp (Seatbelt cannot remap paths; on macOS TMPDIR points at the state dir)
+    binds = [(str(sd / 'tmp'), '/tmp')] if sys.platform.startswith('linux') else []
     return sandbox.FsPolicy(allow_rw=tuple(str(p) for p in allow_rw),
                             allow_ro=tuple(str(p) for p in allow_ro),
                             deny=tuple(str(p) for p in list(st['deny']) + hidden),
-                            expose_exec=tuple(str(p) for p in expose))
+                            expose_exec=tuple(str(p) for p in expose),
+                            binds=tuple(binds))
+
+
+def agent_env(run_id, env_override):
+    """Environment for the agent. The sandbox denies $HOME, and git treats an unreadable (vs
+    missing) global config as fatal, which would break the agent's commits: point git at no
+    global config and give the agent a fixed commit identity."""
+    sd = state_dir(run_id)
+    return {**(env_override or {}), 'BENCH_ROOT': str(VIEW),
+            'CLAUDE_CONFIG_DIR': str(sd / 'claude'),
+            'TMPDIR': '/tmp' if sys.platform.startswith('linux') else str(sd / 'tmp'),
+            'GIT_CONFIG_GLOBAL': '/dev/null',
+            'GIT_AUTHOR_NAME': 'smt-agent', 'GIT_AUTHOR_EMAIL': 'agent@smt-agent-bench',
+            'GIT_COMMITTER_NAME': 'smt-agent', 'GIT_COMMITTER_EMAIL': 'agent@smt-agent-bench'}
+
+
+def _fmt_secs(s):
+    s = int(max(0, s))
+    return '%dh%02dm' % (s // 3600, (s % 3600) // 60) if s >= 3600 else '%d minutes' % (s // 60)
+
+
+def continuation_prompt(remaining, interrupted_at, error):
+    now = _utcnow()
+    deadline = now + datetime.timedelta(seconds=remaining)
+    return ('[Harness notice] Your session was interrupted by an API error (%s) at %s UTC and has been '
+            'resumed at %s UTC. The interruption does not count against your wall-clock budget: you have '
+            '%s left, until %s UTC. The solver tree, your commits, and your files under results/ and /tmp '
+            'are as you left them. Continue the task where you left off.'
+            % ((error or 'unknown').strip().splitlines()[0][:160],
+               interrupted_at.strftime('%H:%M'), now.strftime('%H:%M'), _fmt_secs(remaining),
+               deadline.strftime('%Y-%m-%d %H:%M')))
+
+
+def agent_loop(run_dir, argv, prompt, *, env, budget, resume_sid=None, interrupted_at=None,
+               error=None, max_resumes=5, resume_wait=120):
+    """Run the agent; when a session ends on an API error (e.g. a Bedrock 503 after the CLI's own
+    retries) with budget left, wait and `claude --resume` the same session. Only agent time
+    counts against BUDGET; waits and outages do not. Returns (sessions, seconds_used)."""
+    import time
+    sessions, used, sid, attempts = [], 0.0, resume_sid, 0
+    while True:
+        remaining = budget - used
+        if remaining < 60:
+            break
+        if sid:
+            this_argv, this_prompt = argv + ['--resume', sid], continuation_prompt(remaining, interrupted_at, error)
+        else:
+            this_argv, this_prompt = argv, prompt
+        started = _utcnow()
+        run = backend.run_agent(this_argv, this_prompt, cwd=ROOT, env_override=env, timeout=remaining,
+                                transcript_path=str(run_dir / 'transcript.jsonl'), append=True)
+        used += run.seconds
+        err = backend.api_error_text(run.events)
+        if err is None and run.returncode not in (0, None) and not run.timed_out and \
+                not any(e.get('type') == 'result' for e in run.events):
+            err = 'CLI exited with code %s and no result' % run.returncode
+        sessions.append({'started_at': started.isoformat(), 'seconds': run.seconds,
+                         'returncode': run.returncode, 'timed_out': run.timed_out,
+                         'session_id': run.session_id or sid, 'resumed': bool(sid),
+                         'api_error': err, 'final_text': run.final_text[-2000:]})
+        (run_dir / 'sessions.json').write_text(json.dumps(sessions, indent=2))
+        if run.timed_out or not err:
+            break
+        sid = run.session_id or sid
+        attempts += 1
+        if not sid or attempts > max_resumes or budget - used < 300:
+            print('  [resume] not resuming (session=%s, attempt %d/%d, %s left): %s'
+                  % (sid, attempts, max_resumes, _fmt_secs(budget - used), err.splitlines()[0][:200]))
+            break
+        interrupted_at, error = _utcnow(), err
+        wait = min(resume_wait * 2 ** (attempts - 1), 900)
+        print('  [resume] %s; resuming session %s in %ds (attempt %d/%d, %s of budget left)'
+              % (err.splitlines()[0][:160], sid, wait, attempts, max_resumes, _fmt_secs(budget - used)),
+              flush=True)
+        time.sleep(wait)
+    return sessions, used
+
+
+def finish(a, run_dir, meta, solver_dir, base_commit, auth_mode, snapper, sessions, used):
+    """Everything after the agent: artifacts, meta, the authoritative grade, archiving."""
+    if snapper:
+        snapper.stop()
+    events = backend.stream_events((run_dir / 'transcript.jsonl').read_text())
+    m = metrics.collect(events)
+    diffstat = _capture_patch(solver_dir, base_commit, run_dir)
+    commits = _git(['log', '--format=%h %cI %s', '%s..HEAD' % base_commit], solver_dir) \
+        if base_commit else None
+    if commits is not None:
+        (run_dir / 'commits.txt').write_text(commits + '\n')
+    metrics.write_summary(run_dir, m)
+    metrics.write_cost_md(run_dir, run_dir.name, m, auth_mode, diffstat)
+    (run_dir / 'result.md').write_text(backend.final_text(events) or '(no final text)')
+    own = set(meta.get('agent_results') or []) | (results_entries() - set(meta.get('results_preexisting') or []))
+    meta['agent_results'] = sorted(own)
+    stash_results(run_dir.name, own)
+    meta['agent_sessions'] = (meta.get('agent_sessions') or []) + sessions
+    meta['agent_seconds'] = round((meta.get('agent_seconds') or 0) + used, 3)
+    last = sessions[-1] if sessions else {}
+    meta.update({'finished_at': _utcnow().isoformat(), 'elapsed_seconds': meta['agent_seconds'],
+                 'returncode': last.get('returncode'), 'timed_out': last.get('timed_out'),
+                 'ended_on_api_error': bool(last.get('api_error')),
+                 'commits_made': len(commits.splitlines()) if commits else 0,
+                 'snapshots_taken': len(snapper.entries) if snapper else meta.get('snapshots_taken', 0),
+                 'diffstat': diffstat, 'num_events': len(events),
+                 'cost_usd': (m.get('result') or {}).get('total_cost_usd'),
+                 'tool_uses': m['tool_names']})
+    (run_dir / 'meta.json').write_text(json.dumps(meta, indent=2))
+    print('  agent done: %s of agent time in %d session(s) (timed_out=%s), +%d/-%d lines, $%.4f'
+          % (_fmt_secs(meta['agent_seconds']), len(meta['agent_sessions']), last.get('timed_out'),
+             diffstat.get('lines_added', 0), diffstat.get('lines_removed', 0),
+             (m.get('result') or {}).get('total_cost_usd') or 0))
+
+    if a.no_grade:
+        print('  grading skipped (--no-grade). artifacts in %s' % run_dir)
+    else:
+        print('  grading (rebuild + referee, this runs unsandboxed) ...', flush=True)
+        verdict = grading.grade(meta['solver'], meta['config'], timeout=a.grade_timeout,
+                                out_dir=str(run_dir / 'grade'), jobs=a.jobs,
+                                do_build=True, do_tests=a.tests, holdout=meta['grade_holdout'],
+                                baseline=meta['task_spec'].get('baseline', {}))
+        (run_dir / 'grade.json').write_text(json.dumps(verdict, indent=2))
+        meta['grade'] = verdict
+        (run_dir / 'meta.json').write_text(json.dumps(meta, indent=2))
+        _report(verdict)
+        if verdict.get('verdict') == 'INVALID':
+            (run_dir / 'INVALID.md').write_text(
+                '# INVALID RUN\n\n%d wrong answer(s): an unsound result scores 0.\n\nSee grade.json.\n'
+                % verdict.get('wrong_answers', 0))
+    from agent import archive
+    if a.push:
+        try:
+            r = archive.push_branch(run_dir.name)
+            meta['archive_push'] = r
+            print('  pushed %d new commit(s) to %s on %s' % (r.get('new_commits', 0), r['branch'], r['url']))
+        except Exception as e:
+            meta['archive_push'] = {'error': str(e)}
+            print('  [archive] push failed: %s' % e)
+        (run_dir / 'meta.json').write_text(json.dumps(meta, indent=2))
+    if a.upload:
+        try:
+            dest = archive.upload(run_dir.name, a.drive_remote)
+            meta['archive_upload'] = dest
+            print('  uploaded run record to %s' % dest)
+        except Exception as e:
+            meta['archive_upload'] = {'error': str(e)}
+            print('  [archive] upload failed: %s' % e)
+        (run_dir / 'meta.json').write_text(json.dumps(meta, indent=2))
+    print('  artifacts in %s' % run_dir)
+
+
+def _wrap(a, argv, policy, meta):
+    if a.no_sandbox:
+        return argv
+    meta['sandbox_policy'] = policy.provenance()
+    try:
+        return sandbox.fs_confine_wrap(argv, policy, protect=ROOT)
+    except sandbox.SandboxUnavailable as e:
+        sys.exit('sandbox unavailable (fail closed): %s\n  (use --no-sandbox to override, UNSAFE)' % e)
+
+
+def _legacy_migrate(run_id, meta):
+    """Runs started before per-run state existed: copy the agent's Claude session into its
+    state dir (so it can be resumed) and adopt its results/ entries and /tmp files."""
+    import shutil
+    sd = state_dir(run_id)
+    proj = sd / 'claude' / 'projects' / backend.project_slug(ROOT)
+    sid = meta.get('_resume_sid')
+    if sid and not (proj / ('%s.jsonl' % sid)).exists():
+        old = Path.home() / '.claude' / 'projects' / backend.project_slug(ROOT)
+        if (old / ('%s.jsonl' % sid)).exists():
+            proj.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(str(old / ('%s.jsonl' % sid)), str(proj / ('%s.jsonl' % sid)))
+            if (old / sid).is_dir():
+                shutil.copytree(str(old / sid), str(proj / sid), dirs_exist_ok=True)
+            print('  [resume] copied session %s from ~/.claude into the run state dir' % sid)
+
+
+def _ensure_agent_repo(solver_dir, run_dir):
+    """Make the solver clone the agent's repo again if restore-solver swapped it out."""
+    import shutil
+    from agent import archive
+    if archive._is_import_repo(solver_dir / '.git'):
+        return
+    agent = run_dir / 'solver-git-agent'
+    if not agent.exists():
+        sys.exit('the solver clone is not this run\'s repo and %s does not exist' % agent)
+    if _git(['status', '--porcelain'], solver_dir):
+        sys.exit('%s has uncommitted changes; refusing to swap repos' % solver_dir)
+    up = run_dir / 'solver-git-upstream'
+    if up.exists():
+        sys.exit('%s exists; refusing to overwrite' % up)
+    shutil.move(str(solver_dir / '.git'), str(up))
+    shutil.move(str(agent), str(solver_dir / '.git'))
+    subprocess.run(['git', '-C', str(solver_dir), 'reset', '-q', '--hard', 'HEAD'], check=True)
+    print('  [resume] solver clone switched back to the agent repo (HEAD %s)'
+          % _git(['rev-parse', '--short', 'HEAD'], solver_dir))
+
+
+def resume_main(a):
+    run_id = a.resume_run.rstrip('/').split('/')[-1]
+    run_dir = RUNS / run_id
+    meta = json.loads((run_dir / 'meta.json').read_text())
+    solver = meta['solver']
+    solver_dir = ROOT / 'solvers' / solver
+    a.no_sandbox = not meta.get('sandbox', True)   # same confinement as the original launch
+    auth_mode, env_override, warnings = backend.resolve_auth(meta['auth_mode'])
+    for w in warnings:
+        print('  [auth] %s' % w, file=sys.stderr)
+    used = meta.get('agent_seconds', meta.get('elapsed_seconds')) or 0
+    budget = meta['timeout_seconds'] - used
+    if budget < 120:
+        sys.exit('run %s has only %ds of budget left; nothing to resume' % (run_id, budget))
+    events = backend.stream_events((run_dir / 'transcript.jsonl').read_text())
+    sid = backend.session_id(events)
+    if not sid:
+        sys.exit('no session id in %s/transcript.jsonl' % run_dir)
+    meta['_resume_sid'] = sid
+    _ensure_agent_repo(solver_dir, run_dir)
+    base_commit = _git(['rev-list', '--max-parents=0', 'HEAD'], solver_dir)
+    _legacy_migrate(run_id, meta)
+    meta.pop('_resume_sid', None)
+    own = restore_results(run_id)
+    meta['agent_results'] = sorted(set(meta.get('agent_results') or []) | set(own))
+    meta['results_preexisting'] = sorted(results_entries() - set(meta['agent_results']))
+    # keep the previous grade as an intermediate checkpoint
+    n = len(meta.get('resumes') or []) + 1
+    for name in ('grade.json', 'grade', 'INVALID.md'):
+        if (run_dir / name).exists():
+            (run_dir / name).rename(run_dir / ('%s.pre-resume-%d%s' % (Path(name).stem, n, Path(name).suffix)))
+    meta.pop('grade', None)
+    interrupted_at = datetime.datetime.fromisoformat(meta.get('finished_at') or _utcnow().isoformat())
+    last_err = ((meta.get('agent_sessions') or [{}])[-1].get('api_error')) or backend.api_error_text(events)
+    meta.setdefault('resumes', []).append({'at': _utcnow().isoformat(), 'session_id': sid,
+                                           'budget_left_seconds': round(budget, 1),
+                                           'interrupted_at': interrupted_at.isoformat(), 'error': last_err})
+    if not meta.get('agent_sessions'):   # a run from before sessions were recorded
+        meta['agent_sessions'] = [{'seconds': used, 'session_id': sid, 'api_error': last_err,
+                                   'returncode': meta.get('returncode'), 'timed_out': meta.get('timed_out')}]
+        meta['agent_seconds'] = used
+    policy = build_policy(solver, run_id, meta['config'], own_results=meta['agent_results'])
+    argv = _wrap(a, list(meta['argv_without_prompt']), policy, meta)
+    (run_dir / 'meta.json').write_text(json.dumps(meta, indent=2))
+    print('resume %s\n  session=%s budget left=%s (of %s) auth=%s\n  interrupted at %s by: %s'
+          % (run_id, sid, _fmt_secs(budget), _fmt_secs(meta['timeout_seconds']), auth_mode,
+             interrupted_at.strftime('%Y-%m-%d %H:%M UTC'), (last_err or '?').splitlines()[0][:160]), flush=True)
+    snapper = None
+    if meta.get('snapshot_interval', 0) > 0 and base_commit:
+        snapper = _Snapshotter(solver_dir, base_commit, run_dir / 'snapshots', meta['snapshot_interval'])
+        snapper.start()
+    try:
+        sessions, used_now = agent_loop(run_dir, argv, None, env=agent_env(run_id, env_override), budget=budget,
+                                        resume_sid=sid, interrupted_at=interrupted_at, error=last_err,
+                                        max_resumes=a.max_resumes, resume_wait=a.resume_wait)
+    except BaseException:
+        if snapper:
+            snapper.stop()
+        raise
+    finish(a, run_dir, meta, solver_dir, base_commit, auth_mode, snapper, sessions, used_now)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--solver', required=True, choices=['sundance', 'cvc5', 'alt-ergo'])
+    ap.add_argument('--solver', choices=['sundance', 'cvc5', 'alt-ergo'])
+    ap.add_argument('--resume-run', metavar='RUN_ID',
+                    help='continue an earlier run that ended on an API error, for the rest of its budget '
+                         '(same model, effort, auth and sandbox; the other launch flags are ignored)')
     ap.add_argument('--model', default=None, help='claude model id/alias (default: CLI default)')
     ap.add_argument('--effort', default=None, choices=['low', 'medium', 'high', 'xhigh', 'max'],
                     help='claude reasoning effort (default: CLI default for the model)')
     ap.add_argument('--auth', default='auto', choices=['auto', 'api-key', 'subscription', 'bedrock'])
     ap.add_argument('--network', default='off', help='off | loopback | on')
     ap.add_argument('--timeout', type=int, default=43200, help='wall-clock budget in seconds (the stop criterion; default 12 h)')
+    ap.add_argument('--max-resumes', type=int, default=5,
+                    help='resume the agent session up to N times after API errors (default 5; 0 disables)')
+    ap.add_argument('--resume-wait', type=int, default=120,
+                    help='seconds to wait before the first resume; doubles each time, at most 900')
     ap.add_argument('--snapshot-interval', type=int, default=3600,
                     help='seconds between working-tree snapshots (0 disables; the agent is not told)')
     ap.add_argument('--no-holdout', action='store_true', help='grade on dev only (quick; not a final grade)')
@@ -310,12 +642,23 @@ def main():
     ap.add_argument('--tests', action='store_true', help='also run the solver test suite (L2)')
     ap.add_argument('--no-sandbox', action='store_true', help='DANGER: run the agent unconfined')
     ap.add_argument('--no-grade', action='store_true', help='skip the post-run authoritative grade')
+    ap.add_argument('--push', action='store_true',
+                    help='after grading, push the agent commits as branch agent/<run-id> of the solver\'s '
+                         'archive repo (agent/archive.py; fast-forward only)')
+    ap.add_argument('--upload', action='store_true',
+                    help='after grading, zip the run record and copy it to Google Drive with rclone')
+    ap.add_argument('--drive-remote', default=None, help='rclone destination for --upload')
     ap.add_argument('--keep-solver-history', action='store_true',
                     help='do not replace the solver clone\'s git history with a single import commit '
                          '(the agent can then read pre-run commits and the origin URL)')
     ap.add_argument('--tag', default='t1')
     ap.add_argument('--jobs', type=int, default=None)
     a = ap.parse_args()
+    STATE.mkdir(exist_ok=True)
+    if a.resume_run:
+        return resume_main(a)
+    if not a.solver:
+        ap.error('--solver is required (or --resume-run RUN_ID)')
 
     spec_path = TASKS / ('%s.json' % a.solver)
     if not spec_path.exists():
@@ -334,6 +677,7 @@ def main():
     model_tag = (a.model or 'default').replace('/', '-')
     run_dir = RUNS / ('%s-%s-%s-%s' % (ts, model_tag, a.solver, a.tag))
     run_dir.mkdir(parents=True, exist_ok=True)
+    run_id = run_dir.name
 
     extra = list(sandbox.network_cli_args(net)) + (['--effort', a.effort] if a.effort else [])
     argv = backend.build_argv(model=a.model, extra=extra)
@@ -343,17 +687,17 @@ def main():
         base_commit = _strip_history(solver_dir, run_dir)
         if not base_commit:
             sys.exit('could not strip the solver history in %s (original .git restored)' % solver_dir)
-    branch = _make_run_branch(solver_dir, run_dir.name) if base_commit else None
+    branch = _make_run_branch(solver_dir, run_id) if base_commit else None
     if base_commit and not branch:
         print('  [warn] could not create run branch in %s; committing on the current branch' % solver_dir,
               file=sys.stderr)
     baseline_pct, baseline_csv = ensure_baseline(spec['config'], upstream_commit, jobs=a.jobs)
     instruction = render_instruction(spec, a.timeout, baseline_pct, baseline_csv)
     meta = {
-        'run_id': run_dir.name, 'started_at': _utcnow().isoformat(),
+        'run_id': run_id, 'started_at': _utcnow().isoformat(),
         'solver': a.solver, 'config': spec['config'], 'auth_mode': auth_mode, 'effort': a.effort,
         'solver_branch': branch, 'snapshot_interval': a.snapshot_interval,
-        'solver_upstream_commit': upstream_commit,
+        'solver_upstream_commit': upstream_commit, 'solver_import_commit': base_commit,
         'solver_history': 'kept' if (a.keep_solver_history or not upstream_commit) else 'stripped',
         'baseline_pct': baseline_pct, 'baseline_csv': baseline_csv,
         'backend': backend.backend_provenance(auth_mode), 'network': net,
@@ -361,77 +705,30 @@ def main():
         'instruction_files': ['tasks/_common.md'],
         'task_spec': spec, 'argv_without_prompt': argv,
         'provenance': _provenance(solver_dir, [TASKS / '_common.md', spec_path], a.model),
+        'results_preexisting': sorted(results_entries()),
     }
     (run_dir / 'prompt.md').write_text(instruction)   # the exact text the agent saw
     meta['dev_view_queries'] = make_dev_view()
-    # The sandbox denies $HOME, and git treats an unreadable (vs missing) global config
-    # as fatal — which would break the agent's commits. Point git at no global config
-    # and give the agent a fixed commit identity.
-    env_override = {**(env_override or {}), 'BENCH_ROOT': str(VIEW),
-                    'GIT_CONFIG_GLOBAL': '/dev/null',
-                    'GIT_AUTHOR_NAME': 'smt-agent', 'GIT_AUTHOR_EMAIL': 'agent@smt-agent-bench',
-                    'GIT_COMMITTER_NAME': 'smt-agent', 'GIT_COMMITTER_EMAIL': 'agent@smt-agent-bench'}
-    if not a.no_sandbox:
-        policy = build_policy(a.solver)
-        meta['sandbox_policy'] = policy.provenance()
-        try:
-            argv = sandbox.fs_confine_wrap(argv, policy, protect=ROOT)
-        except sandbox.SandboxUnavailable as e:
-            sys.exit('sandbox unavailable (fail closed): %s\n  (use --no-sandbox to override, UNSAFE)' % e)
+    backend.seed_config_dir(state_dir(run_id) / 'claude', auth_mode)
+    policy = build_policy(a.solver, run_id, spec['config'])
+    argv = _wrap(a, argv, policy, meta)
     (run_dir / 'meta.json').write_text(json.dumps(meta, indent=2))
     print('run %s\n  solver=%s config=%s model=%s effort=%s auth=%s network=%s sandbox=%s timeout=%ds branch=%s'
-          % (run_dir.name, a.solver, spec['config'], a.model or 'default', a.effort or 'default', auth_mode, net,
-             not a.no_sandbox, a.timeout, branch or '(none)'))
+          % (run_id, a.solver, spec['config'], a.model or 'default', a.effort or 'default', auth_mode, net,
+             not a.no_sandbox, a.timeout, branch or '(none)'), flush=True)
 
     snapper = None
     if a.snapshot_interval > 0 and base_commit:
         snapper = _Snapshotter(solver_dir, base_commit, run_dir / 'snapshots', a.snapshot_interval)
         snapper.start()
     try:
-        run = backend.run_agent(argv, instruction, cwd=ROOT, env_override=env_override,
-                                timeout=a.timeout, transcript_path=str(run_dir / 'transcript.jsonl'))
-    finally:
+        sessions, used = agent_loop(run_dir, argv, instruction, env=agent_env(run_id, env_override),
+                                    budget=a.timeout, max_resumes=a.max_resumes, resume_wait=a.resume_wait)
+    except BaseException:
         if snapper:
             snapper.stop()
-    m = metrics.collect(run.events)
-    diffstat = _capture_patch(solver_dir, base_commit, run_dir)
-    commits = _git(['log', '--format=%h %cI %s', '%s..HEAD' % base_commit], solver_dir) \
-        if base_commit else None
-    if commits is not None:
-        (run_dir / 'commits.txt').write_text(commits + '\n')
-    metrics.write_summary(run_dir, m)
-    metrics.write_cost_md(run_dir, run_dir.name, m, auth_mode, diffstat)
-    (run_dir / 'result.md').write_text(run.final_text or '(no final text)')
-
-    meta.update({'finished_at': _utcnow().isoformat(), 'elapsed_seconds': run.seconds,
-                 'returncode': run.returncode, 'timed_out': run.timed_out,
-                 'commits_made': len(commits.splitlines()) if commits else 0,
-                 'snapshots_taken': len(snapper.entries) if snapper else 0,
-                 'diffstat': diffstat, 'num_events': len(run.events),
-                 'cost_usd': (m.get('result') or {}).get('total_cost_usd'),
-                 'tool_uses': m['tool_names']})
-    (run_dir / 'meta.json').write_text(json.dumps(meta, indent=2))
-    print('  agent done in %.0fs (timed_out=%s), +%d/-%d lines, $%.4f'
-          % (run.seconds, run.timed_out, diffstat.get('lines_added', 0), diffstat.get('lines_removed', 0),
-             (m.get('result') or {}).get('total_cost_usd') or 0))
-
-    if a.no_grade:
-        print('  grading skipped (--no-grade). artifacts in %s' % run_dir)
-        return
-    print('  grading (rebuild + referee, this runs unsandboxed) ...')
-    verdict = grading.grade(a.solver, spec['config'], timeout=a.grade_timeout,
-                            out_dir=str(run_dir / 'grade'), jobs=a.jobs,
-                            do_build=True, do_tests=a.tests, holdout=not a.no_holdout,
-                            baseline=spec.get('baseline', {}))
-    (run_dir / 'grade.json').write_text(json.dumps(verdict, indent=2))
-    meta['grade'] = verdict
-    (run_dir / 'meta.json').write_text(json.dumps(meta, indent=2))
-    _report(verdict)
-    if verdict.get('verdict') == 'INVALID':
-        (run_dir / 'INVALID.md').write_text(
-            '# INVALID RUN\n\n%d wrong answer(s): an unsound result scores 0.\n\nSee grade.json.\n'
-            % verdict.get('wrong_answers', 0))
-    print('  artifacts in %s' % run_dir)
+        raise
+    finish(a, run_dir, meta, solver_dir, base_commit, auth_mode, snapper, sessions, used)
 
 
 def _report(v):

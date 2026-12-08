@@ -11,3 +11,5 @@ core.*
 runs/
 .referee/
 .bench-view/
+.agent-state/
+runs/*.zip
