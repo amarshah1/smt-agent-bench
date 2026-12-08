@@ -15,7 +15,8 @@ the other sets, `dev` is a 10% sample by hash of the path and `holdout` is the r
 everything. The canaries are always run in full.
 
 A query counts as solved if the solver answers `unsat` within the time limit, and, for configs that
-produce proofs, the proof checker accepts the proof (edrat-check for Sundance, Logos for cvc5). A `sat`
+produce proofs, the proof checker accepts the proof as a refutation of that query (edrat-check for
+Sundance; Ethos, with the query as its reference, for cvc5: see check_cpc). A `sat`
 answer on a benchmark, or an `unsat` answer on a canary, is a WRONG answer. Any wrong answer makes the
 run invalid.
 """
@@ -36,15 +37,15 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+import cpc_ref
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BENCH = os.environ.get('BENCH_ROOT', os.path.join(ROOT, 'benchmarks'))
 BIN = os.environ.get('BENCH_BIN', os.path.join(ROOT, 'bin'))
 EDRAT_CHECK = os.path.join(ROOT, 'edrat-check', 'edrat_check.py')
 PREP = os.path.join(ROOT, 'scripts', 'prep_smtlib.py')
 CPC_SIG = os.path.join(ROOT, 'tools', 'cpc-signature', 'proofs', 'eo')
-CHECKED = ('VERIFIED', 'VERIFIED-ETHOS')
-# cvc5 proof checkers: Logos first, then Ethos for proofs Logos cannot read. CHECKERS=logos: Logos only.
-CVC5_CHECKERS = os.environ.get('CHECKERS', 'logos,ethos').split(',')
+CHECKED = ('VERIFIED', 'VERIFIED-ETHOS')     # VERIFIED-ETHOS: cvc5 results from before check_cpc
 
 SETS = {   # name -> (folder, path filter, family)
     'verus': ('verus_benchmarks/UFDTLIA/20241211-verus', lambda r: not r.startswith('anvil/splinterdb-smt-'), 'verus'),
@@ -56,7 +57,9 @@ SETS = {   # name -> (folder, path filter, family)
 MAIN_SETS = ['verus', 'verus-additional', 'dafny', 'fstar']
 
 CVC5_STRICT = ['--no-cbqi', '--user-pat=strict']
-CVC5_PROOF = ['--produce-proofs', '--dump-proofs', '--proof-format-mode=cpc', '--proof-granularity=dsl-rewrite']
+# --proof-print-reference: the proof does not redeclare the query's symbols (it refers to the input)
+CVC5_PROOF = ['--produce-proofs', '--dump-proofs', '--proof-format-mode=cpc', '--proof-granularity=dsl-rewrite',
+              '--proof-print-reference']
 
 
 def b(name):
@@ -70,7 +73,7 @@ CONFIGS = {
     'z3-proof': ('z3', 'z3', None, 'Z3, options of the verifier, proof=true (not checked)'),
     'sundance': ('sundance-smt', 'sundance', 'edrat', 'Sundance, eDRAT proofs checked by edrat-check'),
     'sundance-noproof': ('sundance-smt', 'sundance', None, 'Sundance without proofs'),
-    'cvc5': ('cvc5', 'cvc5', 'logos', 'cvc5 --no-cbqi --user-pat=strict, CPC proofs checked by Logos'),
+    'cvc5': ('cvc5', 'cvc5', 'ethos', 'cvc5 --no-cbqi --user-pat=strict, CPC proofs checked by Ethos against the query'),
     'cvc5-noproof': ('cvc5', 'cvc5', None, 'cvc5 --no-cbqi --user-pat=strict without proofs'),
     'alt-ergo': ('alt-ergo', 'alt-ergo', None, 'Alt-Ergo, default options (no proofs)'),
 }
@@ -219,7 +222,14 @@ def solve(cfg, family, query, timeout, work):
         if checker:
             cmd += CVC5_PROOF
             stdout_path = os.path.join(work, 'stdout.txt')
-        cmd += ['--tlimit-per=%d' % (timeout * 1000), query]
+            # cvc5 gets the query with its define-funs inlined: check_cpc compares the proof's assumptions
+            # with these assertions, and Ethos's reference check cannot follow cvc5's define-fun lambdas
+            q = os.path.join(work, 'query.smt2')
+            try:
+                cpc_ref.inline_define_funs(query, q)
+            except (cpc_ref.RefError, RecursionError) as e:
+                return dict(status='error', seconds=0.0, note='reference: %s' % e)
+        cmd += ['--tlimit-per=%d' % (timeout * 1000), q]
     elif kind == 'alt-ergo':
         q = os.path.join(work, 'query.smt2')
         r = subprocess.run([sys.executable, PREP, query, q], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -239,7 +249,7 @@ def solve(cfg, family, query, timeout, work):
         status = 'error'
     note = '' if status != 'error' else (err.strip() or out.strip())[-300:].replace('\n', ' ')
     res = dict(status=status, seconds=round(secs, 3), note=note)
-    if status == 'unsat' and checker == 'logos':
+    if status == 'unsat' and checker == 'ethos':
         # the CPC proof follows the `unsat` line, wrapped in one pair of parentheses (the get-proof response)
         with open(stdout_path, errors='replace') as f:
             text = f.read()
@@ -270,34 +280,41 @@ def check_proof(cfg, query, proof, timeout, work):
         if m:
             note = m.group(1)
         return verdict or 'ERROR', round(secs, 3), note or (err.strip()[-200:] if not verdict else '')
-    if checker == 'logos':
-        # Logos is slow on large proofs: give it 2/3 of the budget and Ethos the rest
-        out, err, secs, rc = run_limited([b('logos'), proof], timeout * 2 / 3)
-        word = out.strip().split('\n')[-1].strip() if out.strip() else ''
-        verdict = {'correct': 'VERIFIED', 'incorrect': 'NOT VERIFIED', 'incomplete': 'INCOMPLETE'}.get(word, 'ERROR')
-        if rc is None:
-            verdict = 'TIMEOUT'
-        note = err.strip()[-200:].replace('\n', ' ') if verdict != 'VERIFIED' else ''
-        if verdict in ('ERROR', 'INCOMPLETE', 'TIMEOUT') and 'ethos' in CVC5_CHECKERS and os.path.exists(b('ethos')) and os.path.isdir(CPC_SIG):
-            # Logos cannot parse this proof (or it is outside Logos's SMT-LIB model): fall back to Ethos
-            ev, es, enote = check_ethos(proof, max(1, timeout - secs), work)
-            return ev, round(secs + es, 3), 'logos: %s %s; ethos: %s' % (verdict, note, enote)
-        return verdict, round(secs, 3), note
+    if checker == 'ethos':
+        return check_cpc(query, proof, timeout, work)
     return '', 0.0, ''
 
 
-def check_ethos(proof, timeout, work):
+def check_cpc(query, proof, timeout, work):
+    """Checks a CPC proof from cvc5 with Ethos, as a refutation of QUERY. On its own, Ethos only checks that the
+    proof's assumptions, under the proof's own declarations, are unsatisfiable. So (see scripts/cpc_ref.py):
+      1. the proof may contain only the commands cvc5 prints (no declarations, rules, include, reference);
+      2. Ethos reads the query (define-funs inlined, as cvc5 saw it) as its *reference*: the query supplies
+         the declarations, and every `assume` in the proof must be one of the query's assertions."""
+    ref = os.path.join(work, 'reference.smt2')
+    try:
+        cpc_ref.inline_define_funs(query, ref)       # from the original query, not the copy cvc5 ran on
+        bad = cpc_ref.proof_command_error(proof)
+    except (cpc_ref.RefError, RecursionError) as e:
+        return 'ERROR', 0.0, 'reference: %s' % e
+    if bad:
+        return 'NOT VERIFIED', 0.0, bad
     # not *.eo: Ethos reads .eo files as signatures, where `let` and `Type` are not available
     f = os.path.join(work, 'proof-with-signature.cpc')
     with open(f, 'w') as g, open(proof) as p:
         g.write('(include "%s/cpc/Cpc.eo")\n(include "%s/cpc/expert/CpcExpert.eo")\n' % (CPC_SIG, CPC_SIG))
+        # after the signature, which Ethos needs to parse the query (the --reference option is read too early)
+        g.write('(reference "%s")\n' % ref.replace('"', '""'))
         shutil.copyfileobj(p, g)
     out, err, secs, rc = run_limited([b('ethos'), '--require-proof-of-false', f], timeout)
     if rc is None:
         return 'TIMEOUT', secs, ''
     text = (out + err).strip()
     if rc == 0 and 'correct' in out and 'incorrect' not in out:
-        return 'VERIFIED-ETHOS', secs, ''
+        return 'VERIFIED', secs, ''
+    m = re.search(r'The assumption \S+ was not part of the referenced assertions', text)
+    if m:
+        return 'NOT VERIFIED', secs, m.group(0)       # the proof refutes something other than the query
     if 'incorrect' in text or 'does not have conclusion false' in text:
         return 'NOT VERIFIED', secs, text[-200:].replace('\n', ' ')
     return 'ERROR', secs, text[-200:].replace('\n', ' ')       # e.g. a parse error: the proof is not checkable

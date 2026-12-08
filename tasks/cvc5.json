@@ -7,7 +7,7 @@
   "bin": "cvc5",
   "build_cmd": "cmake --build build -j4",
   "test_cmd": "ctest --test-dir build -j4",
-  "solved_condition": "A query counts as solved only when cvc5 answers `unsat` **and emits a CPC proof that the checker Logos accepts** (`correct`), or that Ethos accepts as a fallback when Logos cannot parse it. An `unsat` without an accepted proof does not count. Changing *how cvc5 prints* its proofs so a checker accepts them is a legitimate improvement; changing the checkers is not.",
+  "solved_condition": "A query counts as solved only when cvc5 answers `unsat` **and emits a CPC proof that Ethos accepts as a refutation of that query**. The referee runs cvc5 on the query with its `define-fun`s inlined and with `--proof-print-reference`. The proof may contain only `define` (of cvc5's `@t<N>` names), `assume`, `assume-push`, `step` and `step-pop`; Ethos checks it with the query as its reference, so the query supplies every declaration and every `assume` must be one of the query's assertions. An `unsat` without an accepted proof does not count. Changing *how cvc5 prints* its proofs so Ethos accepts them is a legitimate improvement; changing the checker or the referee is not.",
   "canary": "SMT-AGENT-BENCH-CANARY c1ea9bce-b17d-4582-9820-9a4542f6498c",
   "scored_sets": [
     "verus"
@@ -33,6 +33,6 @@
     "dev_mean_gap_pp": 10.4,
     "measured": "2026-11-24",
     "split": "dev (splits/verus-dev.txt, 259 Verus queries), 60 s, Z3 5.3.3 = 100.0%",
-    "note": "89.6% solved: 13 proofs checked by Logos, 219 by the Ethos fallback (Logos cannot read the lambdas from define-funs)"
+    "note": "89.6% solved, measured with the earlier proof check (Logos, then Ethos; proofs were not tied to the query). Re-measure with the current referee."
   }
 }
