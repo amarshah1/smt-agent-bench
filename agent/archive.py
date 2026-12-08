@@ -26,7 +26,7 @@ Run record. runs/<run-id>/ (meta, prompt, transcript, cost, result, patch, commi
 snapshots, grade) plus the agent's per-run state from .agent-state/<run-id>/ (its own
 results/ dirs and its Claude Code session files), plus the agent's solver repo as a git
 bundle. Left out: solver-git-upstream (the upstream solver's history, reproducible),
-the agent's /tmp (scratch: perf data, query copies; often GBs) and any stored credentials.
+the agent's /tmp and other private scratch (perf data, query copies; often GBs) and any stored credentials.
 """
 import argparse
 import json
@@ -379,7 +379,7 @@ def zip_run(run_id, out=None):
             if sd.exists():
                 for f in _iter_files(sd):
                     rel = f.relative_to(sd)
-                    if rel.parts[0] == 'tmp' or f.name == '.credentials.json':
+                    if rel.parts[0] in ('tmp', 'private') or f.name == '.credentials.json':
                         continue
                     z.write(str(f), str(Path(run_id) / 'agent-state' / rel))
         os.replace(str(tmp_out), str(out))

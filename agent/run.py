@@ -47,7 +47,11 @@ from agent import backend, metrics, sandbox, grade as grading
 ROOT = Path(__file__).resolve().parent.parent
 TASKS = ROOT / 'tasks'
 RUNS = ROOT / 'runs'
-STATE = ROOT / '.agent-state'   # per-run agent state (Claude config, /tmp, stashed results/)
+STATE = ROOT / '.agent-state'   # per-run agent state (Claude config, /tmp, results/)
+# Linux (bubblewrap): the agent's results/ is a per-run view (its own dir plus the baseline, read-only),
+# so it does not even see the names of other entries. macOS (Seatbelt cannot remap paths): other
+# entries are masked, and the run's own entries move into its state dir after the run.
+RESULTS_VIEW = sys.platform.startswith('linux')
 BENCH = ROOT / 'benchmarks'
 VIEW = ROOT / '.bench-view'      # what the agent sees as BENCH_ROOT: only the dev split + canaries
 
@@ -311,7 +315,7 @@ def build_policy(solver, run_id, config, own_results=()):
     visible: their results/ entries, their state dirs (Claude sessions, /tmp), runs/ and the
     operator's ~/.claude are all hidden, and the agent's /tmp is its own (Linux)."""
     sd = state_dir(run_id)
-    for sub in ('claude', 'tmp'):
+    for sub in ('claude', 'tmp', 'results'):
         (sd / sub).mkdir(parents=True, exist_ok=True)
     st = backend.claude_state_paths(sd / 'claude')
     home = Path.home()
@@ -353,8 +357,34 @@ def build_policy(solver, run_id, config, own_results=()):
     hidden += others
     z3 = (ROOT / 'bin' / 'z3').resolve()
     expose = [z3] if any(o == z3 or o in z3.parents for o in others) else []
-    # a private /tmp (Seatbelt cannot remap paths; on macOS TMPDIR points at the state dir)
-    binds = [(str(sd / 'tmp'), '/tmp')] if sys.platform.startswith('linux') else []
+    # Linux: private copies of every shared writable scratch location (/tmp, /var/tmp, /dev/shm, and
+    # /run/user/<uid>, which also holds other Claude Code sessions' local sockets), and results/ as a
+    # per-run view. Seatbelt cannot remap paths: on macOS TMPDIR points at the state dir instead.
+    binds = []
+    if sys.platform.startswith('linux'):
+        priv = sd / 'private'
+        for name, dest in (('tmp', '/tmp'), ('vartmp', '/var/tmp'), ('shm', '/dev/shm'),
+                           ('run-user', '/run/user/%d' % os.getuid())):
+            if not Path(dest).is_dir():
+                continue
+            src = sd / 'tmp' if name == 'tmp' else priv / name
+            src.mkdir(parents=True, exist_ok=True)
+            os.chmod(str(src), 0o700)
+            binds.append((str(src), dest))
+        # ~/.cargo is writable (cargo's locks and caches): give each run its own copy, so nothing an
+        # agent writes there reaches a later run
+        cargo = home / '.cargo'
+        if cargo.is_dir():
+            mine = sd / 'private' / 'cargo'
+            if not mine.exists():
+                import shutil
+                shutil.copytree(str(cargo), str(mine), symlinks=True)
+            binds.append((str(mine), str(cargo)))
+        base = ROOT / 'results' / ('%s-dev-t60' % config)
+        binds.append((str(sd / 'results'), str(ROOT / 'results')))
+        if base.is_dir():
+            (sd / 'results' / base.name).mkdir(exist_ok=True)   # mount point for the baseline
+            binds.append((str(base), str(ROOT / 'results' / base.name), 'ro'))
     return sandbox.FsPolicy(allow_rw=tuple(str(p) for p in allow_rw),
                             allow_ro=tuple(str(p) for p in allow_ro),
                             deny=tuple(str(p) for p in list(st['deny']) + hidden),
@@ -451,9 +481,15 @@ def finish(a, run_dir, meta, solver_dir, base_commit, auth_mode, snapper, sessio
     metrics.write_summary(run_dir, m)
     metrics.write_cost_md(run_dir, run_dir.name, m, auth_mode, diffstat)
     (run_dir / 'result.md').write_text(backend.final_text(events) or '(no final text)')
-    own = set(meta.get('agent_results') or []) | (results_entries() - set(meta.get('results_preexisting') or []))
+    if RESULTS_VIEW and not a.no_sandbox:
+        own = {p.name for p in (state_dir(run_dir.name) / 'results').iterdir()} - {'%s-dev-t60' % meta['config']}
+        # entries from a session that ran before results views existed (stashed by name)
+        own |= set(meta.get('agent_results') or [])
+        stash_results(run_dir.name, set(meta.get('agent_results') or []) & results_entries())
+    else:
+        own = set(meta.get('agent_results') or []) | (results_entries() - set(meta.get('results_preexisting') or []))
+        stash_results(run_dir.name, own)
     meta['agent_results'] = sorted(own)
-    stash_results(run_dir.name, own)
     meta['agent_sessions'] = (meta.get('agent_sessions') or []) + sessions
     meta['agent_seconds'] = round((meta.get('agent_seconds') or 0) + used, 3)
     last = sessions[-1] if sessions else {}
@@ -549,7 +585,12 @@ def prepare_solver(a, solver_dir, run_dir):
         _unlock(run_dir)
         sys.exit('solvers/%s has local changes to tracked files; a new run must start from a clean base '
                  'commit (commit or discard them):\n%s' % (solver, dirty))
-    print('  rebuilding %s from its base commit %s ...'
+    # Remove every untracked and ignored file too (build dirs, caches, anything an earlier agent left in
+    # an ignored path), so nothing from an earlier run reaches this one; then a from-scratch build.
+    subprocess.run(['git', '-C', str(solver_dir), 'clean', '-q', '-ffdx'], check=True)
+    subprocess.run(['git', '-C', str(solver_dir), 'submodule', 'foreach', '--recursive', '-q',
+                    'git clean -q -ffdx; git checkout -q -f HEAD'], check=False)
+    print('  rebuilding %s from scratch at its base commit %s ...'
           % (solver, _git(['rev-parse', '--short', 'HEAD'], solver_dir)), flush=True)
     b = grading.rebuild(solver, str(run_dir / 'solver-build.log'), a.jobs)
     if not b['ok']:
@@ -661,7 +702,10 @@ def resume_main(a):
     base_commit = _git(['rev-list', '--max-parents=0', 'HEAD'], solver_dir)
     _legacy_migrate(run_id, meta)
     meta.pop('_resume_sid', None)
-    own = restore_results(run_id)
+    if RESULTS_VIEW and not a.no_sandbox:
+        own = stash_results(run_id, set(meta.get('agent_results') or []) & results_entries())
+    else:
+        own = restore_results(run_id)
     meta['agent_results'] = sorted(set(meta.get('agent_results') or []) | set(own))
     meta['results_preexisting'] = sorted(results_entries() - set(meta['agent_results']))
     # keep the previous grade as an intermediate checkpoint

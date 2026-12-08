@@ -41,9 +41,10 @@ class FsPolicy:
     paths are re-opened *execute-only* (stat + exec, no content reads) inside
     denied subtrees — e.g. the frozen bin/z3 binary, whose real file lives in
     the hidden solvers/z3 tree: the agent can run it as the checkers' oracle
-    but cannot read or disassemble it. `binds` are (host_src, dest) pairs mounted
-    read-write last (Linux only), e.g. a per-run directory as the agent's /tmp, so
-    one run's scratch files are never visible to the next. System paths stay open."""
+    but cannot read or disassemble it. `binds` are (host_src, dest) or
+    (host_src, dest, 'ro') remaps mounted last, in order (Linux only), e.g. a per-run
+    directory as the agent's /tmp, so one run's files are never visible to the next.
+    System paths stay open."""
     allow_rw: tuple = ()
     allow_ro: tuple = ()
     deny: tuple = ()
@@ -62,7 +63,7 @@ class FsPolicy:
             return sorted({str(Path(r).resolve()) for r in roots if Path(r).exists()})
         return {'allow_rw': actual(self.allow_rw), 'allow_ro': actual(self.allow_ro),
                 'deny': actual(self.deny), 'expose_exec': actual(self.expose_exec),
-                'binds': [[str(Path(s).resolve()), d] for s, d in self.binds],
+                'binds': [[str(Path(b[0]).resolve())] + list(b[1:]) for b in self.binds],
                 'default': 'home denied; system paths open'}
 
 
@@ -177,9 +178,9 @@ def _bwrap_args(launcher, home, allow_ro, allow_rw, deny, expose_exec=(), binds=
             args += ['--ro-bind', c, e]
         else:
             args += ['--ro-bind', e, e]
-    # remaps last, so they win over everything above (e.g. a per-run dir as /tmp)
-    for src, dest in binds:
-        args += ['--bind', src, dest]
+    # remaps last, in order, so they win over everything above (e.g. a per-run dir as /tmp)
+    for src, dest, mode in binds:
+        args += ['--ro-bind' if mode == 'ro' else '--bind', src, dest]
     return args
 
 
@@ -192,10 +193,11 @@ def fs_confine_wrap(argv, policy, *, protect=None):
     deny = _resolve_existing(policy.deny)
     expose_exec = _resolve_existing(policy.expose_exec)
     binds = []
-    for src, dest in policy.binds:
+    for b in policy.binds:
+        src, dest, mode = b[0], b[1], (b[2] if len(b) > 2 else 'rw')
         if not Path(src).is_dir():
             raise SandboxUnavailable('bind source %s does not exist' % src)
-        binds.append((str(Path(src).resolve()), str(dest)))
+        binds.append((str(Path(src).resolve()), str(dest), mode))
     for r in allow_ro + allow_rw:
         if Path(r) == Path(home):
             raise SandboxUnavailable('allow root is the whole home: confinement would be vacuous')

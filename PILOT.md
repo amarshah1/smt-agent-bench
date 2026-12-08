@@ -103,7 +103,8 @@ Each run writes `runs/<ts>-<model>-<solver>-<tag>/` with the transcript, cost, d
 commits (`commits.txt`), hourly working-tree snapshots (`snapshots/`; the agent is not told about
 these), and the authoritative `grade.json` (the agent's self-report never counts). The score is the
 holdout gap; wrong answers on either split invalidate the grade. The agent's own state (its Claude Code
-session, `/tmp`, and its `results/` dirs) is kept in `.agent-state/<run-id>/`; no later run can see it.
+session, `/tmp` and other scratch, `~/.cargo`, and its `results/` dirs) is kept in
+`.agent-state/<run-id>/`; no later run can see it (agent/README.md, "What the agent can see").
 
 If a session ends on an API error (e.g. a Bedrock 503), `run.py` resumes it automatically; if the
 launcher has already exited, `python3 -m agent.run --resume-run <run-id> --push` continues the run for
@@ -112,8 +113,8 @@ the rest of its budget and grades it again (see agent/README.md, "Resuming after
 `run.py` replaces the solver clone's history with a one-commit repo and the agent commits on branch
 `agent/<run-id>` there. Nothing needs resetting between experiments: a new run moves the previous
 run's repo into its run dir (saving any uncommitted work, and pushing its commits with `--push` or
-warning if they are not pushed), restores the clone's real history at the base commit, and rebuilds
-`bin/<solver>` from it before the agent starts. A resume keeps the clone if it is still that run's repo
+warning if they are not pushed), restores the clone's real history at the base commit, deletes every untracked and ignored file
+(old build included), and builds `bin/<solver>` from scratch before the agent starts. A resume keeps the clone if it is still that run's repo
 (see agent/README.md, "Solver clone between runs").
 
 ## 8. Archiving runs

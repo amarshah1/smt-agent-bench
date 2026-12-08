@@ -73,8 +73,9 @@ Per-session details are in `sessions.json` and `meta.json` (`agent_sessions`, `a
 `run.py` replaces the solver clone's history with a one-commit repo and the agent commits on branch
 `agent/<run-id>` there; that repo stays in `solvers/<solver>` after the run. A **new run** always starts
 from the unmodified solver: if an earlier run's repo is still in the clone, `run.py` *retires* it first,
-then checks that the clone is clean at its base commit and rebuilds `bin/<solver>` from it
-(`runs/<id>/solver-build.log`). Retiring (`archive.retire`) never loses anything:
+then checks that the clone is clean at its base commit, deletes all untracked and ignored files
+(including the old build directory) and builds `bin/<solver>` from scratch
+(`runs/<id>/solver-build.log`; for cvc5 this includes `configure.sh` and its dependency downloads). Retiring (`archive.retire`) never loses anything:
 
 - it refuses while that run is still in progress (its `.agent-run.pid` lock, or a live `agent.run`/
   `agent.grade` process naming it), and a new run refuses to rebuild a solver another process is using;
@@ -132,13 +133,25 @@ referee's post-run judge. It runs the dev split and the holdout split; the score
 
 ## What the agent can see
 
-Nothing from earlier runs or from the operator: each run has its own state dir `.agent-state/<run-id>/`
-(outside `runs/`) holding its Claude Code config dir (`CLAUDE_CONFIG_DIR`: sessions, memory; the
-operator's `~/.claude`, with every earlier session's transcript, is not visible), its `/tmp` (on Linux a
-bind mount; macOS sets `TMPDIR` there, since Seatbelt cannot remap `/tmp`), and, between sessions, its
-`results/` entries. In `results/` the agent sees only the unmodified solver's dev baseline and its own
-entries; every other entry (Z3's results, earlier agents' self-checks and scripts) is masked, and after
-the run its own entries move into its state dir.
+Nothing from earlier runs or from the operator. Each run has its own state dir `.agent-state/<run-id>/`
+(outside `runs/`, hidden from every other run) holding:
+
+- its Claude Code config dir (`CLAUDE_CONFIG_DIR`: sessions, memory). The operator's `~/.claude`, with
+  every earlier session's transcript, is not visible.
+- on Linux, private copies of every writable place outside the solver tree that persists between runs:
+  `/tmp`, `/var/tmp`, `/dev/shm`, `/run/user/<uid>` and `~/.cargo` are bind mounts of directories in
+  `private/` (and `tmp/`), so nothing an agent writes there reaches another run. (macOS: Seatbelt cannot
+  remap paths; `TMPDIR` points at the state dir, and `~/.cargo` is shared.)
+- its `results/` entries. On Linux the agent's `results/` *is* its state dir's `results/` (a bind
+  mount), with the unmodified solver's dev baseline mounted read-only inside; it cannot even see the
+  names of other entries (Z3's results, earlier agents' self-checks and scripts). On macOS those are
+  masked, and its own entries move into the state dir after the run.
+
+The solver tree is the one shared writable place, and every new run starts it clean: the previous run's
+repo is moved out (see "Solver clone between runs"), then `git clean -ffdx` removes every untracked and
+ignored file (build dirs, caches, anything an agent left in an ignored path) and the solver is built from
+scratch at the base commit. The new agent's repo has a single commit (no earlier branches, `refs/wip`
+or reflog). Earlier runs' repos, uncommitted-work diffs and grades live under `runs/`, which is hidden.
 
 The agent works only on the dev split. `run.py` builds `.bench-view/`, which holds hard links to the 259 dev
 queries and the canaries, and points the agent at it with `BENCH_ROOT`. The sandbox denies `benchmarks/`
