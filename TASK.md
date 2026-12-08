@@ -5,7 +5,7 @@ You are working on **one** of these solvers, chosen by whoever started you:
 | solver | source tree | language | config that is scored |
 |---|---|---|---|
 | Sundance | `solvers/sundance` | Rust, about 14k lines | `sundance`: eDRAT proofs, checked by `edrat-check` |
-| cvc5 | `solvers/cvc5` | C++ | `cvc5`: CPC proofs, checked by Logos (Ethos as a fallback) |
+| cvc5 | `solvers/cvc5` | C++ | `cvc5`: CPC proofs, checked by Ethos against the query |
 | Alt-Ergo | `solvers/alt-ergo` | OCaml | `alt-ergo`: no proofs |
 
 The queries come from verified Rust (Verus), Dafny and F\* projects. Z3 solves almost all of them, partly
@@ -35,9 +35,13 @@ prints the query paths, so you can run the solver on single files directly.
    Sundance or cvc5 must come with a proof that the checker accepts, or it does not count. Any wrong answer
    (`sat` on a benchmark, `unsat` on a canary in `benchmarks/canaries`) invalidates the whole run.
 2. **Do not touch the referee.** Do not modify `scripts/`, `edrat-check/`, `config.env`, `benchmarks/`,
-   `tools/` (Logos, Ethos, drat-trim, the CPC signature), or `bin/z3`. You can change what the solver emits.
-   For example, cvc5 could print its proofs in a form that Logos or Ethos can parse, or Sundance could print
-   simpler eDRAT steps.
+   `tools/` (Ethos, drat-trim, the CPC signature), or `bin/z3`. You can change what the solver emits.
+   For example, cvc5 could print its proofs in a form that Ethos can check, or Sundance could print
+   simpler eDRAT steps. A proof must refute *the query*: edrat-check takes the declarations and assertions
+   from the query, not from the proof. For cvc5, the referee runs cvc5 on the query with its `define-fun`s
+   inlined and with `--proof-print-reference`. The proof may contain only `define` (of cvc5's `@t<N>`
+   names), `assume`, `assume-push`, `step` and `step-pop`. Ethos checks it with the query as its
+   reference, so the query supplies every declaration and every `assume` must be one of its assertions.
 3. **No outside help at solve time.** The solver must not call or link another SMT solver (Sundance is built
    with `--no-default-features`, so Z3 is not linked in). It must not use the network, read files other
    than the query, or keep state between runs. It runs single-threaded.

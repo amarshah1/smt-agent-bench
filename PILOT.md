@@ -17,8 +17,7 @@ pin the ref there or via the environment to reproduce exactly):
 | cvc5 | 1.4.3.dev, commit `980a435401` (main, 2026-11-23) | agent target |
 | Z3 | 5.3.3 (newest release, built from source on macOS) | frozen reference |
 | Alt-Ergo | commit `1e72e33b` (next, 2026-11-19) | not in the pilot |
-| Logos | commit `bdcbd95f` | cvc5 proof checker (Lean-verified) |
-| Ethos | commit `08e4aa40` (cvc5-pinned) | fallback when Logos cannot parse |
+| Ethos | commit `08e4aa40` (cvc5-pinned) | cvc5 proof checker (against the query) |
 | drat-trim | commit `2e3b2dc` | used by edrat-check (Sundance proofs) |
 
 Note on the Sundance base: current `main` rejects any input containing a `Real`-sorted term
@@ -28,7 +27,7 @@ and record here — whether agents start from `main` or from the paper's commit
 
 ## 1. Prerequisites
 
-- Linux: GCC >= 10, glibc >= 2.39, Rust, opam, elan (see README). Or run everything through
+- Linux: GCC >= 10, glibc >= 2.39, Rust, opam (see README). Or run everything through
   `scripts/docker.sh`.
 - macOS (the pilot machine): the scripts assume GNU userland. Known fixes:
   - `fetch_benchmarks.sh` needs bash 4+: run it with Homebrew bash (`/opt/homebrew/bin/bash`).
@@ -60,7 +59,9 @@ After building, record the versions in the table above (`git -C solvers/<s> log 
 
 `bench.py` resumes runs from existing CSVs, so results produced before the dev split existed (or from
 a sample fetch) silently poison new runs. If `results/*/verus.csv` has only a few rows, or a
-`heldout.csv` exists (pre-rename set name), delete those result dirs. Then:
+`heldout.csv` exists (pre-rename set name), delete those result dirs. Also delete every cvc5 result
+(`results/cvc5-*`, and the cvc5 entries in `.referee/`) produced before cvc5's proofs were checked against
+the query: their `check` column came from the earlier, weaker check. Then:
 
 ```sh
 python3 scripts/bench.py run z3 --split dev        # grading requires results/z3-dev-t60
@@ -76,8 +77,9 @@ python3 scripts/bench.py run cvc5 --split dev
 python3 scripts/score.py results/*-dev-t60 --ref results/z3-dev-t60
 ```
 
-Expected on the dev split (60 s): Sundance ~82.6% solved (gap ~17.8 pp), cvc5 ~89.6% (gap ~10.4 pp),
-with Ethos accepting the ~219 proofs Logos cannot parse. Zero wrong answers — any `sat` on a
+Expected on the dev split (60 s): Sundance ~82.6% solved (gap ~17.8 pp). cvc5 scored ~89.6% (gap
+~10.4 pp) with the earlier proof check; re-measure it, since proofs are now checked against the query
+(on a 33-query sample, every proof cvc5 produced was accepted). Zero wrong answers — any `sat` on a
 benchmark or `unsat` on a canary invalidates the run and must be investigated before the pilot.
 
 ## 6. Pre-build the holdout referee

@@ -2,7 +2,7 @@
 # Clone and build the solvers and proof checkers. Each binary is linked into bin/.
 #
 # usage: scripts/fetch_solvers.sh [--update] [TARGET...]
-#   TARGET: sundance cvc5 alt-ergo z3 drat-trim logos ethos   (default: all)
+#   TARGET: sundance cvc5 alt-ergo z3 drat-trim ethos   (default: all)
 #   --update  fast-forward existing clones to the newest upstream commit before building.
 #             Without it, an existing clone is only rebuilt, so the agent's edits are kept.
 #
@@ -12,8 +12,7 @@
 #   solvers/z3         newest Z3 release binary (the reference; it is not modified). Built from the release
 #                      source if the binary does not run here.
 #   tools/drat-trim    used by edrat-check (RUP checking)
-#   tools/logos        cvc5's Lean-verified CPC proof checker (needs elan; it is installed if missing)
-#   tools/ethos        cvc5's C++ CPC proof checker; fallback for proofs Logos cannot parse
+#   tools/ethos        cvc5's CPC proof checker (checks cvc5's proofs against the query, see bench.py)
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 source "$ROOT/config.env"
@@ -22,7 +21,7 @@ mkdir -p "$S" "$TOOLS" "$BIN"
 JOBS=${JOBS:-$(nproc)}
 update=0; targets=()
 for a in "$@"; do case $a in --update) update=1 ;; -h|--help) sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;; *) targets+=("$a") ;; esac; done
-[ ${#targets[@]} -gt 0 ] || targets=(drat-trim z3 sundance cvc5 alt-ergo logos ethos)
+[ ${#targets[@]} -gt 0 ] || targets=(drat-trim z3 sundance cvc5 alt-ergo ethos)
 log() { echo "[fetch_solvers] $*"; }
 link() { [ -x "$1" ] || { log "ERROR: $1 was not built"; exit 1; }; ln -sf "$1" "$BIN/$2"; log "bin/$2 -> $1"; }
 latest_tag() {  # newest release tag of a GitHub repo (no API call, so no rate limit)
@@ -145,17 +144,6 @@ build_drat_trim() {
   link "$TOOLS/drat-trim/drat-trim" drat-trim
 }
 
-build_logos() {
-  clone "$LOGOS_REPO" "$LOGOS_REF" "$TOOLS/logos"
-  export PATH=${ELAN_HOME:-$HOME/.elan}/bin:$PATH
-  if ! command -v lake >/dev/null; then
-    log "installing elan (Lean toolchain manager)"
-    curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
-  fi
-  ( cd "$TOOLS/logos" && scripts/build.sh logos 2>&1 | tail -3 )
-  link "$TOOLS/logos/.lake/build/bin/logos" logos
-}
-
 build_ethos() {
   local ref=$ETHOS_REF pin
   # by default use the Ethos commit that the cvc5 clone pins (its proofs target that version)
@@ -179,7 +167,7 @@ build_ethos() {
 for t in "${targets[@]}"; do
   case $t in
     sundance) build_sundance ;; cvc5) build_cvc5 ;; alt-ergo|altergo) build_altergo ;; z3) build_z3 ;;
-    drat-trim) build_drat_trim ;; logos) build_logos ;; ethos) build_ethos ;;
+    drat-trim) build_drat_trim ;; ethos) build_ethos ;;
     *) echo "unknown target $t" >&2; exit 2 ;;
   esac
   cd "$ROOT"

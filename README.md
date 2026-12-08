@@ -16,8 +16,7 @@ This repo contains no benchmarks and no solver code. Its scripts pull them from 
 | **cvc5** | [cvc5/cvc5](https://github.com/cvc5/cvc5) | `main`, built from source |
 | **Alt-Ergo** | [OCamlPro/alt-ergo](https://github.com/OCamlPro/alt-ergo) | `next`, built from source |
 | Z3 (reference, not modified) | [Z3Prover/z3](https://github.com/Z3Prover/z3) | newest release |
-| Logos, cvc5's newest proof checker (verified in Lean) | [cvc5/logos](https://github.com/cvc5/logos) | `main` |
-| Ethos (fallback when Logos cannot parse a proof) | [cvc5/ethos](https://github.com/cvc5/ethos) | commit pinned by cvc5 |
+| Ethos, cvc5's proof checker | [cvc5/ethos](https://github.com/cvc5/ethos) | commit pinned by cvc5 |
 | drat-trim (used by the eDRAT checker) | [marijnheule/drat-trim](https://github.com/marijnheule/drat-trim) | `master` |
 
 Sundance proofs are checked by [`edrat-check/`](edrat-check/), a new open-source eDRAT checker in
@@ -37,8 +36,8 @@ python3 scripts/bench.py run alt-ergo --split dev
 python3 scripts/score.py results/*-dev-t60 --ref results/z3-dev-t60
 ```
 
-The machine needs GCC >= 10 (for cvc5), glibc >= 2.39 (for the Z3 release binary), Rust, opam, and elan
-(the Lean toolchain manager, needed for Logos). On older machines, run everything through
+The machine needs GCC >= 10 (for cvc5), glibc >= 2.39 (for the Z3 release binary), Rust, and opam.
+On older machines, run everything through
 `scripts/docker.sh`, which uses the Ubuntu 24.04 image in `Dockerfile`. For example:
 `scripts/docker.sh scripts/fetch_solvers.sh`, or `scripts/docker.sh python3 scripts/bench.py run cvc5`.
 Binaries built inside the container only run inside it.
@@ -55,7 +54,7 @@ configurations follow the paper:
 |---|---|---|
 | `z3` (reference) | `z3` + the verifier's options, no proofs | `unsat` |
 | `sundance` | `sundance-smt --arithmetic internalincremental --proof=P` (+`--infer-triggers` on Dafny/F\*) | `unsat` and **edrat-check accepts P** |
-| `cvc5` | `cvc5 --no-cbqi --user-pat=strict --produce-proofs --dump-proofs --proof-format-mode=cpc --proof-granularity=dsl-rewrite` | `unsat` and **Logos says `correct`** (or Ethos accepts it, if Logos cannot parse it) |
+| `cvc5` | `cvc5 --no-cbqi --user-pat=strict --produce-proofs --dump-proofs --proof-format-mode=cpc --proof-granularity=dsl-rewrite --proof-print-reference`, on the query with its `define-fun`s inlined | `unsat` and **Ethos accepts the proof as a refutation of the query** (see below) |
 | `alt-ergo` | `alt-ergo --timelimit=T` on the query rewritten by `scripts/prep_smtlib.py` | `unsat` (no proofs; the canaries keep it honest) |
 | `sundance-noproof`, `cvc5-noproof`, `z3-proof` | the same without proofs, or with Z3 proofs (not checked) | for reference only |
 
@@ -92,14 +91,26 @@ The newest versions start in a different place:
 - **Sundance `main`** (since PR #251) rejects every input that contains a `Real`-sorted term, including
   unused declarations in a prelude. This rejects nearly all Verus-additional, Dafny and F\* queries
   ("unsupported theory: real arithmetic"). The paper's commit was `c175059`.
-- **Logos cannot check most of cvc5's Verus proofs; Ethos can.** On the dev split, cvc5 answers `unsat` on
-  232 of 259 queries. Logos accepts 13 of those proofs, and Ethos (the fallback) accepts the other 219, so
-  cvc5 scores 89.6%. The reason is that SMT-LIB `define-fun`s with arguments are lambdas in CPC. cvc5 prints
-  them as `(define f () (lambda ...))` and expands them in the proof with `refl`, `ho_cong` and
-  `beta-reduce`. That is how CPC is meant to work, but Logos has no representation for `lambda` (its
-  `docs/parser.md` says so). With the `define-fun`s inlined in the input, Logos accepts all of these proofs,
-  though it takes up to about 500 s on proofs of a few MB. If only Logos (the verified checker) should
-  count, use `CHECKERS=logos`; cvc5 then scores 5.0%.
+- **cvc5's proofs are checked against the query, by Ethos.** A CPC proof carries its own declarations and
+  assumptions, and a proof checker on its own only checks that *those* assumptions are unsatisfiable. Given
+  just the proof, Ethos and Logos (cvc5's Lean-verified checker) accept, for any query, a 4-line proof of
+  `x ∧ ¬x`, or a proof that re-declares a sort of the query as a one-element datatype. Ethos also accepts a
+  proof that declares its own rule `(declare-rule magic () :conclusion false)`. So `bench.py` (`check_cpc`,
+  `scripts/cpc_ref.py`):
+  1. runs cvc5 with `--proof-print-reference`, so the proof does not re-declare the query's symbols, on the
+     query with its `define-fun`s inlined. Ethos's reference check cannot follow cvc5's `define-fun`
+     lambdas: on a 31-proof sample, 28 failed at a `refl` step, and all 31 pass with the `define-fun`s
+     inlined, at about the same solving time;
+  2. rejects any proof that uses a command other than `define` (of cvc5's `@t<N>` names), `assume`,
+     `assume-push`, `step` and `step-pop`;
+  3. has Ethos check the proof with `(reference "<query>")`, so the query supplies the declarations and
+     every `assume` must be one of the query's assertions. A proof that assumes anything else is reported
+     as rejected (`NOT VERIFIED`).
+  Logos is not used: it ignores `reference` (its `docs/parser.md` says it does not check a proof against
+  the input problem), and it took up to the 600 s limit on proofs that Ethos checks in under a second.
+  Queries with `push`/`pop` or `define-fun-rec` cannot be checked this way (Ethos's reference check does not
+  support them); they count as `error`. None of the 33 Verus dev queries this was tested on has them, and
+  `bench.py` expects `push` only in the (unscored) Dafny/F\* sets.
 - Z3 5.x has a built-in `List` sort, so queries that declare `List` fail in Z3. The eDRAT checker then falls
   back to RUP for the affected lemmas.
 - Alt-Ergo `next`/2.6.x is under the **OCamlPro Non-Commercial License**, not open source. Check that the
