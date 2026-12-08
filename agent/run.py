@@ -298,6 +298,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--solver', required=True, choices=['sundance', 'cvc5', 'alt-ergo'])
     ap.add_argument('--model', default=None, help='claude model id/alias (default: CLI default)')
+    ap.add_argument('--effort', default=None, choices=['low', 'medium', 'high', 'xhigh', 'max'],
+                    help='claude reasoning effort (default: CLI default for the model)')
     ap.add_argument('--auth', default='auto', choices=['auto', 'api-key', 'subscription', 'bedrock'])
     ap.add_argument('--network', default='off', help='off | loopback | on')
     ap.add_argument('--timeout', type=int, default=43200, help='wall-clock budget in seconds (the stop criterion; default 12 h)')
@@ -333,7 +335,8 @@ def main():
     run_dir = RUNS / ('%s-%s-%s-%s' % (ts, model_tag, a.solver, a.tag))
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    argv = backend.build_argv(model=a.model, extra=sandbox.network_cli_args(net))
+    extra = list(sandbox.network_cli_args(net)) + (['--effort', a.effort] if a.effort else [])
+    argv = backend.build_argv(model=a.model, extra=extra)
     upstream_commit = _git(['rev-parse', 'HEAD'], solver_dir)
     base_commit = upstream_commit
     if upstream_commit and not a.keep_solver_history:
@@ -348,7 +351,7 @@ def main():
     instruction = render_instruction(spec, a.timeout, baseline_pct, baseline_csv)
     meta = {
         'run_id': run_dir.name, 'started_at': _utcnow().isoformat(),
-        'solver': a.solver, 'config': spec['config'], 'auth_mode': auth_mode,
+        'solver': a.solver, 'config': spec['config'], 'auth_mode': auth_mode, 'effort': a.effort,
         'solver_branch': branch, 'snapshot_interval': a.snapshot_interval,
         'solver_upstream_commit': upstream_commit,
         'solver_history': 'kept' if (a.keep_solver_history or not upstream_commit) else 'stripped',
@@ -376,8 +379,8 @@ def main():
         except sandbox.SandboxUnavailable as e:
             sys.exit('sandbox unavailable (fail closed): %s\n  (use --no-sandbox to override, UNSAFE)' % e)
     (run_dir / 'meta.json').write_text(json.dumps(meta, indent=2))
-    print('run %s\n  solver=%s config=%s model=%s auth=%s network=%s sandbox=%s timeout=%ds branch=%s'
-          % (run_dir.name, a.solver, spec['config'], a.model or 'default', auth_mode, net,
+    print('run %s\n  solver=%s config=%s model=%s effort=%s auth=%s network=%s sandbox=%s timeout=%ds branch=%s'
+          % (run_dir.name, a.solver, spec['config'], a.model or 'default', a.effort or 'default', auth_mode, net,
              not a.no_sandbox, a.timeout, branch or '(none)'))
 
     snapper = None
